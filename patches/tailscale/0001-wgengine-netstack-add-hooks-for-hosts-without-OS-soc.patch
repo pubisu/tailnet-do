@@ -10,19 +10,19 @@ exported IsLocalIP. Used when running in a Cloudflare Durable Object,
 where outbound TCP goes through cloudflare:sockets and there is no UDP.
 
 diff --git a/wgengine/netstack/netstack.go b/wgengine/netstack/netstack.go
-index de27614100847fb60d04f823a4fb8e173086a3eb..3b0fd5ab339a75954996f8d1da3685e247c21e60 100644
+index de27614100847fb60d04f823a4fb8e173086a3eb..30ac06ec2c2a11168651135a9a6d7e1ad81debd9 100644
 --- a/wgengine/netstack/netstack.go
 +++ b/wgengine/netstack/netstack.go
-@@ -1270,6 +1270,9 @@ func (ns *Impl) isSelfDst(pkt *stack.PacketBuffer) bool {
+@@ -1268,6 +1268,9 @@ func (ns *Impl) isSelfDst(pkt *stack.PacketBuffer) bool {
+ 	return false
+ }
  
- // isLocalIP reports whether ip is a Tailscale IP assigned to this
- // node directly (but not a subnet-routed IP).
 +// IsLocalIP reports whether ip is one of this node's Tailscale addresses.
 +func (ns *Impl) IsLocalIP(ip netip.Addr) bool { return ns.isLocalIP(ip) }
 +
+ // isLocalIP reports whether ip is a Tailscale IP assigned to this
+ // node directly (but not a subnet-routed IP).
  func (ns *Impl) isLocalIP(ip netip.Addr) bool {
- 	return ns.atomicIsLocalIPFunc.Load()(ip)
- }
 @@ -1823,6 +1826,15 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  	}
  }
