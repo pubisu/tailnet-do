@@ -49,4 +49,7 @@ require (
 	golang.zx2c4.com/wireguard/windows v1.0.1 // indirect
 )
 
-replace tailscale.com => ../vendor/tailscale
+replace (
+	github.com/coder/websocket => ../vendor/websocket
+	tailscale.com => ../vendor/tailscale
+)

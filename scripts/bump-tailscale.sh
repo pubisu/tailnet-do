@@ -42,4 +42,13 @@ cd go
 go mod tidy
 go run tailscale.com/cmd/featuretags --min --add="$keep" >"$root/go/tags.txt.new"
 mv tags.txt.new tags.txt
+cd ..
+
+# go.mod replaces this library with our patched copy, so a new version that
+# Tailscale asks for has to be checked out here too.
+want=$(cd go && go list -m -f '{{.Version}}' github.com/coder/websocket)
+if ! git -C vendor/websocket ls-remote origin "refs/tags/$want" "refs/tags/$want^{}" |
+  grep -q "^$(git rev-parse :vendor/websocket)"; then
+  echo "Tailscale now uses coder/websocket $want. Move vendor/websocket to it as well."
+fi
 echo "Now on $version. Run npm run build, test, and commit."

@@ -97,7 +97,8 @@ Options: `authKey`, `clientID`, `idToken`, `preauthorized`, `hostname`, `control
 
 - `go/` holds the Go engine: a js/wasm main built against the vendored Tailscale tree.
 - `vendor/tailscale` is a git submodule pinned to the tested commit.
-- `patches/tailscale/` holds our changes to Tailscale as `git format-patch` files.
+- `vendor/websocket` is the WebSocket library that Tailscale uses, pinned to the same version.
+- `patches/` holds our changes to both as `git format-patch` files.
 - `src/` is the JS library. `src/tailnet.wasm` is a build output.
 - `examples/exit-node/` is an exit node that also serves a page on the tailnet.
 - `examples/oidc/` serves a page on the tailnet and logs in without an auth key.
