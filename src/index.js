@@ -7,6 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import { connect as cfConnect } from "cloudflare:sockets";
 import "./wasm_exec.js";
 import engineWasm from "./tailnet.wasm";
+import { authKeyMinter } from "./federation.js";
 
 const DEFAULT_DOH = "https://cloudflare-dns.com/dns-query";
 const KEEPALIVE_MS = 20_000;
@@ -151,6 +152,12 @@ export class Tailnet {
    * options:
    *   authKey         Tailscale auth key. Omit to use interactive login
    *                   (the URL shows up in status().loginURL).
+   *   clientID        Client ID of a Tailscale federated identity. With idToken
+   *                   and tags, logs in without an auth key. Unused if authKey
+   *                   is set.
+   *   idToken         Where to get OIDC tokens for clientID: a Cloudflare
+   *                   oidc_tokens binding, or any object with getToken().
+   *   preauthorized   With clientID, skip device approval (default false).
    *   hostname        Device name on the tailnet.
    *   controlURL      Control server (Headscale etc.). Defaults to Tailscale.
    *   ephemeral       Remove the device when it goes offline.
@@ -174,6 +181,7 @@ export class Tailnet {
   }
 
   static async #create(ctx, options) {
+    const getAuthKey = options.authKey ? null : authKeyMinter(options);
     const api = await loadEngine(options);
     if (options.onLog) logSinks.add(options.onLog);
     const kv = ctx.storage.kv;
@@ -181,6 +189,7 @@ export class Tailnet {
     const t = new Tailnet(ctx, options);
     t.#node = api.newNode({
       authKey: options.authKey ?? "",
+      getAuthKey,
       hostname: options.hostname ?? "",
       controlURL: options.controlURL ?? "",
       ephemeral: !!options.ephemeral,
@@ -303,6 +312,9 @@ export class TailnetObject extends DurableObject {
     const env = this.env ?? {};
     return {
       authKey: env.TS_AUTHKEY,
+      clientID: env.TS_CLIENT_ID,
+      idToken: env.TS_OIDC,
+      tags: env.TS_TAGS?.split(/[\s,]+/).filter(Boolean),
       hostname: env.TS_HOSTNAME,
       controlURL: env.TS_CONTROL_URL,
     };
