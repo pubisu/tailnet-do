@@ -1,0 +1,76 @@
+name: Release
+
+# Pushing a tag such as v1.2.3 publishes the npm package to GitHub Packages and
+# attaches the same file to a GitHub release. The version comes from the tag. The
+# registry only takes names under the owner's scope, so that is added here too.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yaml
+    permissions:
+      contents: read
+
+  package:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the release
+      packages: write # publish to GitHub Packages
+      id-token: write # OIDC token that signs the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false # build what is attested from source, not from another run's cache
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://npm.pkg.github.com
+      - run: npm run build
+      - name: Pack
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          npm pkg set \
+            name="@${GITHUB_REPOSITORY_OWNER,,}/tailnet-do" \
+            repository.type=git \
+            repository.url="git+https://github.com/$GITHUB_REPOSITORY.git"
+          npm version --no-git-tag-version --allow-same-version "${VERSION#v}"
+          mkdir -p dist
+          npm pack --pack-destination dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          # The engine too, so that an installed copy can be checked by itself
+          subject-path: |
+            dist/*.tgz
+            src/tailnet.wasm
+      - name: Publish to the registry
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag=latest
+          if [[ "$VERSION" == *-* ]]; then tag=next; fi
+          npm publish ./dist/*.tgz --tag "$tag"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          flags=(--generate-notes)
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" dist/*.tgz "${flags[@]}"

@@ -25,6 +25,32 @@ export default {
 
 Set `TS_AUTHKEY` (and optionally `TS_HOSTNAME`, `TS_CONTROL_URL`) as secrets. Without an auth key, the node starts an interactive login and puts the URL in `status().loginURL`.
 
+## Install
+
+The package has the engine prebuilt, so you don't need Go. It is in GitHub's npm registry, which asks for a token even for public packages. Put this in your project's `.npmrc`, with a classic personal access token that has `read:packages` in `GITHUB_TOKEN`:
+
+```ini
+@pubisu:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+```sh
+npm install tailnet-do@npm:@pubisu/tailnet-do
+```
+
+Or install the same file from a [release](https://github.com/pubisu/tailnet-do/releases), without a token:
+
+```sh
+npm install tailnet-do@https://github.com/pubisu/tailnet-do/releases/download/v<VERSION>/pubisu-tailnet-do-<VERSION>.tgz
+```
+
+The package and the engine in it have an attestation that says which commit and workflow built them. To check a download, or the engine you have installed:
+
+```sh
+gh attestation verify pubisu-tailnet-do-<VERSION>.tgz --repo pubisu/tailnet-do
+gh attestation verify node_modules/tailnet-do/src/tailnet.wasm --repo pubisu/tailnet-do
+```
+
 ## Logging in without an auth key
 
 An [OIDC token binding](https://developers.cloudflare.com/workers/configuration/federated-credentials/oidc-tokens/) can replace `TS_AUTHKEY` through Tailscale's [workload identity federation](https://tailscale.com/docs/features/workload-identity-federation), so there is no secret to store or rotate. Under `worker.env` in `cloudflare.config.ts`:
