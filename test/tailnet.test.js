@@ -1,5 +1,5 @@
 // The library in workerd, on a tailnet that testnet/ runs on this machine. Needs
-// Go and the test build of the engine: npm run build:test
+// Go and the test build of the library: npm run build:test
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -79,9 +79,7 @@ async function joinTailnet(name, options) {
 }
 
 before(async () => {
-  for (const file of ["index.js", "federation.js"]) {
-    copyFileSync(join(here, "../../src", file), join(here, "build/src", file));
-  }
+  copyFileSync(join(here, "../src/index.js"), join(here, "build/src/index.js"));
   const bin = join(tmp, "testnet");
   execFileSync("go", ["build", "-o", bin, "."], { cwd: join(here, "testnet"), stdio: "inherit" });
   testnet = start(bin, [], /testnet is up/);
@@ -171,6 +169,10 @@ test("runs several objects in one isolate", async () => {
   assert.deepEqual([bob, carol], [1 << 20, 1 << 20]);
 });
 
+test("serves Workers over RPC", async () => {
+  assert.deepEqual(await json("alice", "rpc", "bob:7"), ["Running", "over RPC"]);
+});
+
 test("logs in interactively without an auth key", async () => {
   await json("dave", "start", JSON.stringify({ hostname: "dave" }));
   const { state, loginURL } = await eventually("login URL", async () => {
@@ -183,16 +185,35 @@ test("logs in interactively without an auth key", async () => {
 });
 
 test("mints an auth key with OIDC, and only to log in", async () => {
-  await joinTailnet("erin", { oidc: true, tags: ["tag:do"] });
+  await joinTailnet("erin", { oidc: "erin's+jwt", tags: ["tag:do"], preauthorized: true });
   const keys = (await net("logins", { name: "erin" })).map(({ authKey }) => authKey).filter(Boolean);
   assert.equal(keys.length, 1);
   assert.match(keys[0], /^tskey-minted-/);
+  assert.deepEqual(await net("minted", { jwt: "erin's+jwt" }), {
+    clientID: "client",
+    create: { reusable: false, ephemeral: false, preauthorized: true, tags: ["tag:do"] },
+  });
+});
+
+test("reports why OIDC failed, without the token", async () => {
+  for (const [name, reason] of [
+    ["refused", /token exchange failed: HTTP 403 subject does not match/],
+    ["moved", /token exchange failed: HTTP 302/], // and doesn't follow
+  ]) {
+    await json(name, "start", JSON.stringify({ hostname: name, oidc: `${name}-jwt`, tags: ["tag:do"] }));
+    const { error } = await eventually("an error", async () => {
+      const status = await json(name, "status");
+      return status.error && status;
+    });
+    assert.match(error, reason);
+    assert.doesNotMatch(error, /jwt/);
+  }
 });
 
 test("waits for approval without using up more keys", async () => {
   await net("approve", { on: 1 });
   try {
-    await json("frank", "start", JSON.stringify({ hostname: "frank", oidc: true, tags: ["tag:do"] }));
+    await json("frank", "start", JSON.stringify({ hostname: "frank", oidc: "frank-jwt", tags: ["tag:do"] }));
     await eventually("approval", async () => (await json("frank", "status")).state === "NeedsMachineAuth");
     await sleep(4000); // time for some retries
   } finally {
@@ -224,6 +245,7 @@ test("outlives control", async () => {
   // Control is back once alice hears of a new device.
   await joinTailnet("heidi", { authKey: "tskey-heidi" });
   await eventually("news from control", () => node("alice", "fetch", "http://heidi/").catch(() => null), 50_000);
+  await eventually("alice to be back", () => net("echo", { addr: `${addr}:7`, n: 1000 }).catch(() => null));
 });
 
 test("logs in again when control has forgotten the device", async () => {
@@ -236,7 +258,10 @@ test("logs in again when control has forgotten the device", async () => {
   assert.equal((await json("erin", "ready")).state, "Running");
 });
 
-test("rejects options that are gone", async () => {
+test("rejects options that make no sense", async () => {
+  await assert.rejects(json("grace", "start", '{"clientID":"c"}'), /clientID needs idToken/);
+  await assert.rejects(json("grace", "start", '{"oidc":"jwt"}'), /at least one tag/);
+  await assert.rejects(json("grace", "start", '{"controlURL":"nonsense"}'), /controlURL/);
   await assert.rejects(json("grace", "start", '{"exitNode":true}'), /not supported/);
   await assert.rejects(json("grace", "start", '{"advertiseRoutes":["10.0.0.0/8"]}'), /not supported/);
 });

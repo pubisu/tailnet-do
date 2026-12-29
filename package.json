@@ -9,15 +9,13 @@
   },
   "files": [
     "src/index.js",
-    "src/federation.js",
     "src/engine/"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js",
-    "test:engine": "cd test/engine && npm test",
+    "test": "cd test && npm test",
     "patch": "./scripts/apply-patches.sh",
     "build": "./scripts/apply-patches.sh && ./scripts/build-engine.sh",
-    "build:test": "./scripts/apply-patches.sh && ./scripts/build-engine.sh test/engine/build/src/engine --features insecure-for-tests"
+    "build:test": "./scripts/apply-patches.sh && ./scripts/build-engine.sh test/build/src/engine --features insecure-for-tests"
   },
   "license": "MIT"
 }

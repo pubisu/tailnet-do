@@ -2,7 +2,7 @@ node_modules/
 .wrangler/
 rust/target/
 src/engine/
-test/engine/build/
+test/build/
 .dev.vars
 .cloudflare/
 .DS_Store

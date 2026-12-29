@@ -1,9 +1,9 @@
 {
-  "name": "tailnet-do-engine-test",
+  "name": "tailnet-do-test",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test --test-timeout=240000 engine.test.js"
+    "test": "node --test --test-timeout=240000 tailnet.test.js"
   },
   "devDependencies": {
     "wrangler": "^4.177.0"

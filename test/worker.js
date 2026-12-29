@@ -1,4 +1,4 @@
-// Drives the library for engine.test.js: http://localhost/<object>/<operation>
+// Drives the library for tailnet.test.js: http://localhost/<object>/<operation>
 import { TailnetObject } from "./build/src/index.js"; // with the test build of the engine
 
 // Gives the control server a name, since the real one has one. workerd looks up
@@ -6,13 +6,14 @@ import { TailnetObject } from "./build/src/index.js"; // with the test build of 
 const CONTROL = "control.test";
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
-  const url = new URL(input instanceof Request ? input.url : input);
+  const request = new Request(input, init);
+  const url = new URL(request.url);
   if (url.hostname === CONTROL) {
     url.hostname = "127.0.0.1";
-    return realFetch(url, init);
+    return realFetch(new Request(url, request));
   }
   if (url.pathname !== "/dns-query") {
-    return realFetch(input, init);
+    return realFetch(request);
   }
   const name = url.searchParams.get("name");
   const isA = url.searchParams.get("type") === "A";
@@ -27,7 +28,7 @@ export class Node extends TailnetObject {
   tailnetOptions() {
     const { oidc, ...options } = this.ctx.storage.kv.get("options");
     if (oidc) {
-      Object.assign(options, { clientID: "client", idToken: { getToken: async () => "jwt" } });
+      Object.assign(options, { clientID: "client", idToken: { getToken: async () => oidc } });
     }
     return { controlURL: `http://${CONTROL}:9911`, ...options };
   }
@@ -78,8 +79,20 @@ export class Node extends TailnetObject {
 
 export default {
   async fetch(request, env) {
+    const { pathname, searchParams } = new URL(request.url);
+    const [, name, operation] = pathname.split("/");
+    const object = env.NODE.getByName(name);
     try {
-      return await env.NODE.getByName(new URL(request.url).pathname.split("/")[1]).fetch(request);
+      if (operation === "rpc") {
+        // The methods for Workers without a node of their own.
+        const { readable, writable } = await object.tailnetConnect(searchParams.get("q"));
+        const writer = writable.getWriter();
+        await writer.write(new TextEncoder().encode("over RPC"));
+        await writer.close();
+        const { state } = await object.tailnetStatus();
+        return Response.json([state, await new Response(readable).text()]);
+      }
+      return await object.fetch(request);
     } catch (e) {
       return new Response(e.message, { status: 500 });
     }

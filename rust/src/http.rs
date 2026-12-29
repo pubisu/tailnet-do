@@ -10,43 +10,31 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Array, Function, Promise, Uint8Array};
 use tailscale::netstack::TcpStream;
 use tokio::{task::spawn_local, time::timeout};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+use web_sys::{Headers, RequestInit, ResponseInit};
 
-use crate::{
-    Result, error, header_pairs,
-    node::{Inner, describe},
-};
+use crate::{Result, describe, error, node::Node, resolve};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[wasm_bindgen]
-extern "C" {
-    /// A request, `{method, url, headers, body}`, or a response, `{status,
-    /// headers, body}`. `headers` has `[name, value]` pairs.
-    pub type Message;
-
-    #[wasm_bindgen(method, getter)]
-    fn method(this: &Message) -> String;
-    #[wasm_bindgen(method, getter)]
-    fn url(this: &Message) -> String;
-    #[wasm_bindgen(method, getter)]
-    fn status(this: &Message) -> u16;
-    #[wasm_bindgen(method, getter)]
-    fn headers(this: &Message) -> Option<Array>;
-    #[wasm_bindgen(method, getter)]
-    fn body(this: &Message) -> Option<Uint8Array>;
+fn to_js_headers(headers: &HeaderMap) -> Result<Headers> {
+    let js = Headers::new()?;
+    for (name, value) in headers {
+        js.append(name.as_str(), &String::from_utf8_lossy(value.as_bytes()))?;
+    }
+    Ok(js)
 }
 
-/// The headers and body to send. Headers that are about the connection, which
-/// is not the one the message came from, are left out.
-fn parts_to_send(message: &Message) -> Result<(HeaderMap, Full<Bytes>)> {
+/// The headers to send on. Those that are about the connection, which is not the
+/// one the message came from, are left out.
+fn from_js_headers(js: &Headers) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
-    for pair in message.headers().iter().flat_map(|headers| headers.iter()) {
-        let pair: Array = pair.unchecked_into();
+    for pair in js_sys::try_iter(js)?.into_iter().flatten() {
+        let pair: Array = pair?.unchecked_into();
         let (name, value) = (pair.get(0).as_string(), pair.get(1).as_string());
         let name: HeaderName = name.unwrap_or_default().parse().map_err(error)?;
         if !matches!(
@@ -62,20 +50,17 @@ fn parts_to_send(message: &Message) -> Result<(HeaderMap, Full<Bytes>)> {
             headers.append(name, value);
         }
     }
-    let body = message.body().map(|body| body.to_vec()).unwrap_or_default();
-    Ok((headers, Full::new(body.into())))
+    Ok(headers)
 }
 
-fn object(fields: &[(&str, JsValue)]) -> JsValue {
-    let object = Object::new();
-    for (name, value) in fields {
-        Reflect::set(&object, &(*name).into(), value).expect("a new object can be set");
-    }
-    object.into()
+/// Reads the body of a JS `Request` or `Response` from its `arrayBuffer()`.
+async fn from_js_body(buffer: Promise) -> Result<Full<Bytes>> {
+    let bytes = Uint8Array::new(&JsFuture::from(buffer).await?);
+    Ok(Full::new(bytes.to_vec().into()))
 }
 
-fn bytes(body: &Bytes) -> JsValue {
-    Uint8Array::from(&body[..]).into()
+fn to_js_body(body: &Bytes) -> Option<Uint8Array> {
+    (!body.is_empty()).then(|| Uint8Array::from(&body[..]))
 }
 
 /// Answers the requests on one connection.
@@ -104,33 +89,30 @@ async fn respond(
     let (parts, body) = request.into_parts();
     let host = parts.headers.get(HOST).and_then(|host| host.to_str().ok());
     let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+    let url = format!("http://{}{path}", host.unwrap_or_default());
     let body = body.collect().await.map_err(error)?.to_bytes();
-    let mut request = vec![
-        ("method", parts.method.as_str().into()),
-        (
-            "url",
-            format!("http://{}{path}", host.unwrap_or_default()).into(),
-        ),
-        ("headers", header_pairs(&parts.headers).into()),
-    ];
-    if !body.is_empty() {
-        request.push(("body", bytes(&body)));
-    }
+    let init = RequestInit::new();
+    init.set_method(parts.method.as_str());
+    init.set_headers_headers(&to_js_headers(&parts.headers)?);
+    init.set_body_opt_u8_array(to_js_body(&body).as_ref());
+    let request = web_sys::Request::new_with_str_and_init(&url, &init)?;
 
-    let result = handler.call2(&JsValue::NULL, &object(&request), who)?;
-    let result: Message = JsFuture::from(Promise::resolve(&result))
-        .await?
-        .unchecked_into();
-    let (headers, body) = parts_to_send(&result)?;
-    let mut response = Response::new(body);
+    let result = resolve(handler.call2(&JsValue::NULL, &request, who)?).await?;
+    let result: web_sys::Response = result
+        .dyn_into()
+        .map_err(|_| error("the handler has to return a Response"))?;
+    let mut response = Response::new(from_js_body(result.array_buffer()?).await?);
     *response.status_mut() = StatusCode::from_u16(result.status()).map_err(error)?;
-    *response.headers_mut() = headers;
+    *response.headers_mut() = from_js_headers(&result.headers())?;
     Ok(response)
 }
 
-/// Makes a request to a tailnet device. Doesn't follow redirects.
-pub async fn fetch(node: &Inner, message: Message) -> Result {
-    let url: Uri = message.url().parse().map_err(error)?;
+/// Makes a request to a tailnet device, with the arguments of the JS `fetch()`.
+/// Doesn't follow redirects.
+pub async fn fetch(node: &Node, input: &JsValue, init: &RequestInit) -> Result {
+    // `input` may also be a string or a URL. The constructor sorts that out.
+    let js = web_sys::Request::new_with_request_and_init(input.unchecked_ref(), init)?;
+    let url: Uri = js.url().parse().map_err(error)?;
     let (Some("http"), Some(authority)) = (url.scheme_str(), url.authority()) else {
         return Err(error("only http:// URLs can be fetched over the tailnet"));
     };
@@ -139,18 +121,17 @@ pub async fn fetch(node: &Inner, message: Message) -> Result {
         authority.host(),
         authority.port_u16().unwrap_or(80)
     );
-    let (headers, body) = parts_to_send(&message)?;
-    let mut request = Request::builder()
-        .method(message.method().as_str())
-        .uri(url.path_and_query().map_or("/", |path| path.as_str()))
-        .body(body)
-        .map_err(error)?;
-    *request.headers_mut() = headers;
     let host = match authority.as_str().rsplit_once('@') {
         Some((_, host)) => host,
         None => authority.as_str(),
     };
     let host = HeaderValue::from_str(host).map_err(error)?;
+    let mut request = Request::builder()
+        .method(js.method().as_str())
+        .uri(url.path_and_query().map_or("/", |path| path.as_str()))
+        .body(from_js_body(js.array_buffer()?).await?)
+        .map_err(error)?;
+    *request.headers_mut() = from_js_headers(&js.headers())?;
     request.headers_mut().insert(HOST, host);
 
     let stream = node.dial(&address).await.map_err(error)?;
@@ -163,11 +144,12 @@ pub async fn fetch(node: &Inner, message: Message) -> Result {
     };
     let (parts, body) = timeout(FETCH_TIMEOUT, exchange)
         .await
-        .map_err(|_| error(format!("fetch {}: timed out", message.url())))?
-        .map_err(|e| error(format!("fetch {}: {e}", message.url())))?;
-    Ok(object(&[
-        ("status", parts.status.as_u16().into()),
-        ("headers", header_pairs(&parts.headers).into()),
-        ("body", bytes(&body)),
-    ]))
+        .map_err(|_| error(format!("fetch {url}: timed out")))?
+        .map_err(|e| error(format!("fetch {url}: {e}")))?;
+    let init = ResponseInit::new();
+    init.set_status(parts.status.as_u16());
+    init.set_headers_headers(&to_js_headers(&parts.headers)?);
+    let body = to_js_body(&body);
+    let response = web_sys::Response::new_with_opt_js_u8_array_and_init(body.as_ref(), &init)?;
+    Ok(response.into())
 }

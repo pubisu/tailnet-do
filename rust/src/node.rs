@@ -1,7 +1,7 @@
 //! Gets a device on the tailnet and keeps it there.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashMap,
     fmt::Display,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use js_sys::{Function, Promise};
+use js_sys::Function;
 use serde_json::json;
 use tailscale::{
     Config, Device, Error, InternalErrorKind, NodeInfo,
@@ -23,9 +23,14 @@ use tokio::{
 };
 use ts_control::RegistrationError;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::{JsFuture, tokio::EventLoop};
+use wasm_bindgen_futures::tokio::EventLoop;
 
-use crate::{Result, error, http, sock::Sock, to_js};
+use crate::{
+    describe, http,
+    options::{Login, Options, State},
+    socket::Socket,
+    to_js,
+};
 
 /// The storage key of the device's private keys. Not one that the Go engine used
 /// before: an object from that time becomes a new device.
@@ -43,31 +48,6 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 const MIN_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
-
-#[wasm_bindgen]
-extern "C" {
-    /// What `src/index.js` passes to the constructor of `Node`.
-    pub type NodeConfig;
-
-    #[wasm_bindgen(method, getter, js_name = authKey)]
-    fn auth_key(this: &NodeConfig) -> String;
-    #[wasm_bindgen(method, getter, js_name = getAuthKey)]
-    fn auth_key_minter(this: &NodeConfig) -> Option<Function>;
-    #[wasm_bindgen(method, getter)]
-    fn hostname(this: &NodeConfig) -> String;
-    #[wasm_bindgen(method, getter, js_name = controlURL)]
-    fn control_url(this: &NodeConfig) -> String;
-    #[wasm_bindgen(method, getter)]
-    fn ephemeral(this: &NodeConfig) -> bool;
-    #[wasm_bindgen(method, getter)]
-    fn tags(this: &NodeConfig) -> Vec<String>;
-    #[wasm_bindgen(method, catch, js_name = getState)]
-    fn get_state(this: &NodeConfig, key: &str) -> Result<Option<String>>;
-    #[wasm_bindgen(method, catch, js_name = setState)]
-    fn set_state(this: &NodeConfig, key: &str, value: &str) -> Result<()>;
-    #[wasm_bindgen(method, catch, js_name = onStatus)]
-    fn on_status(this: &NodeConfig, status: &JsValue) -> Result<()>;
-}
 
 /// What to do with the connections to a port.
 pub enum Handler {
@@ -95,10 +75,21 @@ impl Online {
     }
 }
 
-pub struct Inner {
-    js: NodeConfig,
-    control_url: Option<url::Url>,
-    state: Cell<&'static str>,
+/// What `Tailnet.status()` shows besides the device. The state has the names of
+/// the Go client.
+#[derive(Default)]
+struct Status {
+    state: &'static str,
+    login_url: Option<String>,
+    error: Option<String>,
+}
+
+const RUNNING: &str = "Running";
+
+pub struct Node {
+    pub ctx: State,
+    pub options: Options,
+    status: watch::Sender<Status>,
     online: watch::Sender<Option<Online>>,
     /// Tells `run` that the device's netstack is gone.
     broken: Notify,
@@ -106,40 +97,45 @@ pub struct Inner {
     ports: RefCell<HashMap<u16, oneshot::Sender<()>>>,
 }
 
-impl Inner {
-    pub fn new(js: NodeConfig) -> Result<Rc<Self>> {
-        let control_url = match js.control_url() {
-            url if url.is_empty() => None,
-            url => Some(url.parse().map_err(|e| error(format!("controlURL: {e}")))?),
-        };
-        Ok(Rc::new(Self {
-            js,
-            control_url,
-            state: Cell::new("NoState"),
+impl Node {
+    pub fn new(ctx: State, options: Options) -> Self {
+        Self {
+            ctx,
+            options,
+            status: watch::Sender::new(Status {
+                state: "NoState",
+                ..Default::default()
+            }),
             online: watch::Sender::new(None),
             broken: Notify::new(),
             ports: Default::default(),
-        }))
+        }
     }
 
-    pub fn status(&self) -> JsValue {
-        let mut status = json!({ "state": self.state.get() });
+    pub fn status(&self) -> serde_json::Value {
+        let status = self.status.borrow();
+        let mut json = json!({ "state": status.state });
         if let Some(online) = &*self.online.borrow() {
-            status["name"] = json!(online.name);
-            status["addrs"] = json!([online.v4, online.v6]);
+            json["name"] = json!(online.name);
+            json["addrs"] = json!([online.v4, online.v6]);
         }
-        to_js(status)
+        if let Some(url) = &status.login_url {
+            json["loginURL"] = json!(url);
+        }
+        if let Some(e) = &status.error {
+            json["error"] = json!(e);
+        }
+        json
     }
 
-    fn report(&self, status: serde_json::Value) {
-        if let Err(e) = self.js.on_status(&to_js(status)) {
-            tracing::error!(error = ?e, "onStatus failed");
-        }
+    /// Waits until the node is on the tailnet.
+    pub async fn running(&self) {
+        let mut status = self.status.subscribe();
+        let _ = status.wait_for(|status| status.state == RUNNING).await;
     }
 
     fn set_state(&self, state: &'static str) {
-        self.state.set(state);
-        self.report(json!({ "state": state }));
+        self.status.send_modify(|status| status.state = state);
     }
 
     // ---- staying online ----------------------------------------------------
@@ -154,14 +150,16 @@ impl Inner {
                     // The old device kept its connections until now, in case only
                     // control was down.
                     self.replace(Some(Online::new(device.clone(), &node)));
-                    self.set_state("Running");
-                    self.report(json!({ "error": null, "loginURL": null }));
+                    self.status.send_replace(Status {
+                        state: RUNNING,
+                        ..Default::default()
+                    });
                     self.watch(device, node).await;
                     tracing::warn!("lost the connection to control, connecting again");
                 }
                 Err(e) => {
                     tracing::error!("{e}; trying again in {wait:?}");
-                    self.report(json!({ "error": e }));
+                    self.status.send_modify(|status| status.error = Some(e));
                     sleep(wait).await;
                     wait = (2 * wait).min(MAX_RETRY);
                 }
@@ -200,15 +198,12 @@ impl Inner {
         let mut config = Config {
             key_state,
             client_name: Some("tailnet-do".into()),
-            requested_hostname: Some(match self.js.hostname() {
-                name if name.is_empty() => "tailnet-do".into(),
-                name => name,
-            }),
-            requested_tags: self.js.tags(),
-            ephemeral: self.js.ephemeral(),
+            requested_hostname: Some(self.options.hostname.clone()),
+            requested_tags: self.options.tags.clone(),
+            ephemeral: self.options.ephemeral,
             ..Default::default()
         };
-        if let Some(url) = &self.control_url {
+        if let Some(url) = &self.options.control_url {
             config.control_server_url = url.clone();
         }
 
@@ -260,7 +255,8 @@ impl Inner {
                             continue;
                         }
                     }
-                    self.report(json!({ "loginURL": url.as_str() }));
+                    self.status
+                        .send_modify(|status| status.login_url = Some(url.to_string()));
                     login_url = Some(url);
                 }
                 RegistrationError::MachineNotAuthorized(None) => {
@@ -280,29 +276,25 @@ impl Inner {
 
     /// The device's keys, and whether they are new.
     fn keys(&self) -> Result<(PersistState, bool), String> {
-        let stored = self.js.get_state(KEYS).map_err(|e| describe(&e))?;
-        if let Some(stored) = stored {
+        let kv = self.ctx.storage().kv();
+        let key = format!("{}{KEYS}", self.options.state_prefix);
+        if let Some(stored) = kv.get(&key).map_err(|e| describe(&e))? {
             let keys = serde_json::from_str(&stored).map_err(|e| format!("stored keys: {e}"))?;
             return Ok((keys, false));
         }
         let keys = PersistState::default();
         let json = serde_json::to_string(&keys).expect("keys are plain data");
-        self.js.set_state(KEYS, &json).map_err(|e| describe(&e))?;
+        kv.put(&key, &json).map_err(|e| describe(&e))?;
         Ok((keys, true))
     }
 
     /// The auth key from the options, or a new one if they say how to get it.
     async fn auth_key(&self) -> Result<Option<String>, String> {
-        let key = self.js.auth_key();
-        if !key.is_empty() {
-            return Ok(Some(key));
+        match &self.options.login {
+            Login::AuthKey(key) => Ok(Some(key.clone())),
+            Login::Federation(federation) => federation.mint_auth_key().await.map(Some),
+            Login::Interactive => Ok(None),
         }
-        let Some(mint) = self.js.auth_key_minter() else {
-            return Ok(None);
-        };
-        let key = async { JsFuture::from(Promise::resolve(&mint.call0(&JsValue::NULL)?)).await };
-        let key = key.await.map_err(|e| describe(&e))?;
-        Ok(key.as_string())
     }
 
     // ---- connections -------------------------------------------------------
@@ -434,8 +426,9 @@ impl Inner {
         let who = self.whois(stream.remote_addr()).await;
         match handler {
             Handler::Tcp(on_conn) => {
-                let sock = Sock::new(EventLoop::current(), stream);
-                if let Err(e) = on_conn.call2(&JsValue::NULL, &sock.into(), &who) {
+                let handled = Socket::new(EventLoop::current(), stream)
+                    .and_then(|socket| on_conn.call2(&JsValue::NULL, &socket.into(), &who));
+                if let Err(e) = handled {
                     tracing::error!("listen handler: {}", describe(&e));
                 }
             }
@@ -449,13 +442,5 @@ async fn in_time<T, E: Display>(call: impl Future<Output = Result<T, E>>) -> Res
     match timeout(CONTROL_TIMEOUT, call).await {
         Ok(result) => result.map_err(|e| format!("control: {e}")),
         Err(_) => Err("control did not answer in time".into()),
-    }
-}
-
-/// The message of a JS exception.
-pub fn describe(e: &JsValue) -> String {
-    match e.dyn_ref::<js_sys::Error>() {
-        Some(e) => e.message().into(),
-        None => format!("{e:?}"),
     }
 }

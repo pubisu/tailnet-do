@@ -1,4 +1,4 @@
-// Command testnet is a tailnet on localhost for the engine's tests:
+// Command testnet is a tailnet on localhost for the tests:
 // Tailscale's test control server, a DERP relay and a Go device ("gopeer").
 //
 // It prints one line once it is up. Tests drive it over HTTP on 127.0.0.1:9913:
@@ -7,6 +7,7 @@
 //	/echo?addr=&n=   send n bytes to addr from gopeer and check that they come back
 //	/node?name=      what control knows about a device
 //	/logins?name=    the device's registrations since the last call
+//	/minted?jwt=     the auth key that this OIDC token was traded for
 //	/open?url=       open a login URL, as a person would
 //	/approve?on=     turn device approval by an admin on or off
 //	/forget?name=    remove a device, as control does to an ephemeral one
@@ -31,7 +32,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"tailscale.com/derp/derpserver"
@@ -51,7 +51,8 @@ const (
 
 func must[T any](v T, err error) T {
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, "testnet:", err) // the log goes to gate
+		os.Exit(1)
 	}
 	return v
 }
@@ -98,6 +99,12 @@ func (o *outlet) cut(d time.Duration) {
 	o.mu.Lock()
 	o.off = false
 	o.mu.Unlock()
+}
+
+// minted is what Tailscale's API was asked for to trade an OIDC token.
+type minted struct {
+	ClientID string          `json:"clientID"`
+	Create   json.RawMessage `json:"create"`
 }
 
 // login is a registration that a device sent.
@@ -179,7 +186,12 @@ func main() {
 	}
 	g := &gate{ctl: ctl, known: map[key.NodePublic]bool{}, used: map[string]bool{}, logins: map[string][]login{}}
 	controlOutlet := &outlet{Listener: must(net.Listen("tcp", controlAddr))}
-	go http.Serve(controlOutlet, withAPI(ctl))
+	a := &api{minted: map[string]*minted{}}
+	controlMux := http.NewServeMux()
+	controlMux.Handle("/", ctl)
+	controlMux.HandleFunc("POST /api/v2/oauth/token-exchange", a.exchange)
+	controlMux.HandleFunc("POST /api/v2/tailnet/-/keys", a.createKey)
+	go http.Serve(controlOutlet, controlMux)
 
 	peer := &tsnet.Server{
 		Dir: must(os.MkdirTemp("", "testnet")), Store: new(mem.Store), Ephemeral: true,
@@ -246,6 +258,11 @@ func main() {
 		defer delete(g.logins, q.Get("name"))
 		return g.logins[q.Get("name")], nil
 	})
+	handle("/minted", func(q url.Values) (any, error) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.minted[q.Get("jwt")], nil
+	})
 	handle("/open", func(q url.Values) (any, error) {
 		return ctl.CompleteAuth(q.Get("url")), nil
 	})
@@ -273,24 +290,49 @@ func main() {
 	// its relay connection for that. Let it, or it loses packets of the tests.
 	time.Sleep(5 * time.Second)
 
-	api := must(net.Listen("tcp", apiAddr))
+	ln = must(net.Listen("tcp", apiAddr))
 	fmt.Println("testnet is up")
-	http.Serve(api, mux)
+	http.Serve(ln, mux)
 }
 
-// withAPI adds the parts of Tailscale's API that turn an OIDC token into an auth
-// key to the control server.
-func withAPI(ctl http.Handler) http.Handler {
-	var minted atomic.Int64
-	mux := http.NewServeMux()
-	mux.Handle("/", ctl)
-	mux.HandleFunc("POST /api/v2/oauth/token-exchange", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"access_token":"token"}`)
-	})
-	mux.HandleFunc("POST /api/v2/tailnet/-/keys", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"key":"tskey-minted-%d"}`, minted.Add(1))
-	})
-	return mux
+// api has the parts of Tailscale's API that turn an OIDC token into an auth key.
+type api struct {
+	mu     sync.Mutex
+	minted map[string]*minted // by OIDC token
+}
+
+func (a *api) exchange(w http.ResponseWriter, r *http.Request) {
+	jwt := r.PostFormValue("jwt")
+	switch jwt {
+	case "refused-jwt":
+		http.Error(w, "subject does not match", http.StatusForbidden)
+		return
+	case "moved-jwt":
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.minted[jwt] = &minted{ClientID: r.PostFormValue("client_id")}
+	json.NewEncoder(w).Encode(map[string]string{"access_token": "for " + jwt})
+}
+
+func (a *api) createKey(w http.ResponseWriter, r *http.Request) {
+	jwt, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer for ")
+	var req struct {
+		Capabilities struct {
+			Devices struct{ Create json.RawMessage }
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	m := a.minted[jwt]
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || m == nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	m.Create = req.Capabilities.Devices.Create
+	json.NewEncoder(w).Encode(map[string]string{"key": "tskey-minted-" + rand.Text()})
 }
 
 func servePeer(w http.ResponseWriter, r *http.Request) {

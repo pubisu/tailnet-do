@@ -21,6 +21,16 @@ ts_control = { path = "../vendor/tailscale-rs/crates/control_plane/ts_control" }
 url = "2"
 wasm-bindgen = "0.2.131"
 wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3", features = [
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultController",
+    "Request",
+    "RequestInit",
+    "Response",
+    "ResponseInit",
+    "WritableStream",
+] }
 worker = { version = "0.10.0", features = ["experimental_tokio"] }
 
 [features]

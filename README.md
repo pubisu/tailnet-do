@@ -86,7 +86,18 @@ Inside a Durable Object, `Tailnet.start(ctx, options)` returns a node. `TailnetO
 - `listen(port, (socket, who) => {})` accepts raw TCP.
 - `whois("ip:port")`, `status()` and `ready()` do what their names say.
 
-Options: `authKey`, `clientID`, `idToken`, `preauthorized`, `hostname`, `controlURL`, `ephemeral`, `tags`, `keepAlive`, `statePrefix`, `onLog`.
+The options of `Tailnet.start`:
+
+- `authKey`: a Tailscale auth key.
+- `clientID`, `idToken`: log in with OIDC instead. `idToken` is an `oidc_tokens` binding, or any object with `getToken()`. Needs `tags`.
+- `preauthorized`: with OIDC, skip device approval.
+- `hostname`: the device's name on the tailnet.
+- `controlURL`: another control server, such as Headscale.
+- `ephemeral`: remove the device when it goes offline.
+- `tags`: ACL tags to ask for, such as `["tag:do"]`.
+- `keepAlive`: keep the object in memory with an alarm, which is the default. If you have an `alarm()` of your own, call `tailnet.alarm()` in it.
+- `statePrefix`: what the storage keys of the node start with, `tailnet:` by default.
+- `onLog(line)`: gets the log instead of the console.
 
 `TailnetObject` also exposes `tailnetConnect`, `tailnetFetch` and `tailnetStatus` as RPC methods, so Workers without their own node can use the tailnet through a DO stub.
 
@@ -108,11 +119,11 @@ Up to version 0.1.2 the engine was Tailscale's Go client. An object from that ti
 
 ## Layout and building
 
-- `rust/` holds the engine: what connects tailscale-rs to JS.
+- `rust/` is the library: the JS API on top of tailscale-rs.
+- `src/index.js` declares the one class that Rust can't. `src/engine/` is a build output: the wasm, and the JS that wasm-bindgen generates to load it.
 - `vendor/tailscale-rs` is a git submodule pinned to the tested release.
 - `patches/` holds our changes to it as `git format-patch` files.
-- `src/` is the JS library. `src/engine/` is a build output.
-- `test/engine/` runs the library in `workerd` on a tailnet on localhost, with a control server, a relay and a device from Tailscale's Go code.
+- `test/` runs the library in `workerd` on a tailnet on localhost, with a control server, a relay and a device from Tailscale's Go code.
 - `examples/serve/` serves a page on the tailnet.
 - `examples/oidc/` does too, and logs in without an auth key.
 
@@ -124,12 +135,12 @@ cd examples/serve && npm install && npm run dev
 
 The build needs [rustup](https://rustup.rs) and Python, and downloads the rest: the compiler in `rust/rust-toolchain.toml`, Cloudflare's `worker-build` and an Emscripten SDK. The first one takes several minutes.
 
-To test the engine, which also needs Go:
+The tests also need Go:
 
 ```sh
 npm run build:test
-(cd test/engine && npm install)
-npm run test:engine
+(cd test && npm install)
+npm test
 ```
 
 The examples use [`cf`](https://developers.cloudflare.com/cf/), the Cloudflare CLI, with Wrangler as its bundler. It needs Node.js 22.19 or later. The library itself works with `cf` and Wrangler projects alike.
