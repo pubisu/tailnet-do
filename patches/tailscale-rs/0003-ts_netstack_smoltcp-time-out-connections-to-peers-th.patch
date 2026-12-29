@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:20:02 +0000
+Subject: ts_netstack_smoltcp: time out connections to peers that are gone
+
+A connect to a peer that never answers waited forever, and a closed
+connection whose peer never closed its side stayed around forever. Both
+held on to the socket and its buffers, 128 KiB each.
+
+diff --git a/crates/net/overlay/ts_netstack_smoltcp/src/netcore/socket_impl/tcp/stream.rs b/crates/net/overlay/ts_netstack_smoltcp/src/netcore/socket_impl/tcp/stream.rs
+index ab2b11457e99166be4ef47b2235a605f1c2b469a..0e1b1e73101600264b8ece1b0fd0a66ee0bd6418 100644
+--- a/crates/net/overlay/ts_netstack_smoltcp/src/netcore/socket_impl/tcp/stream.rs
++++ b/crates/net/overlay/ts_netstack_smoltcp/src/netcore/socket_impl/tcp/stream.rs
+@@ -1,7 +1,7 @@
+ use core::sync::atomic::Ordering;
+ 
+ use bytes::Bytes;
+-use smoltcp::{iface::SocketHandle, socket::tcp};
++use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration};
+ 
+ use crate::netcore::{
+     Netstack, WARN_PENDING_CLOSES,
+@@ -11,6 +11,12 @@ use crate::netcore::{
+     },
+ };
+ 
++/// How long to wait for the peer to answer a new connection.
++const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
++
++/// How long a closed connection may wait for its peer to close too.
++const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
++
+ impl Netstack {
+     /// Process a TCP stream command.
+     #[tracing::instrument(skip_all, fields(?cmd, ?handle), level = "debug")]
+@@ -40,6 +46,7 @@ impl Netstack {
+                 }
+ 
+                 let mut sock = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
++                sock.set_timeout(Some(CONNECT_TIMEOUT));
+ 
+                 if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, local_endpoint)
+                 {
+@@ -114,6 +121,7 @@ impl Netstack {
+                     sock.abort();
+                 } else {
+                     sock.close();
++                    sock.set_timeout(Some(CLOSE_TIMEOUT));
+                 }
+                 self.pending_tcp_closes.push(handle);
+                 Response::Ok
+@@ -172,6 +180,7 @@ impl Netstack {
+             // data to read from the connection, so return Connected.
+             tcp::State::Established | tcp::State::CloseWait => {
+                 tracing::trace!("connection succeeded");
++                sock.set_timeout(None);
+                 TcpStreamResponse::Connected { handle }.into()
+             }
+ 

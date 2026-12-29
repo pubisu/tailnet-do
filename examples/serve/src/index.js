@@ -1,21 +1,19 @@
 import { TailnetObject } from "../../../src/index.js";
 
 // One Durable Object = one tailnet device. It serves a small page to tailnet
-// peers on port 80, and can optionally act as an exit node (TS_EXIT_NODE=1).
-export class ExitNode extends TailnetObject {
+// peers on port 80.
+export class Node extends TailnetObject {
   tailnetOptions() {
     return {
       ...super.tailnetOptions(),
-      hostname: this.env.TS_HOSTNAME ?? "cf-exit",
-      exitNode: this.env.TS_EXIT_NODE === "1",
-      statePrefix: "ts:", // keeps the device identity from the first prototype
+      hostname: this.env.TS_HOSTNAME ?? "cf-serve",
     };
   }
 
   async onTailnet(tailnet) {
     tailnet.serve(80, (request, who) =>
       Response.json({
-        hello: who?.displayName ?? "unknown",
+        hello: who?.nodeName ?? "unknown",
         you: who,
         node: tailnet.status().name,
         path: new URL(request.url).pathname,
@@ -41,7 +39,7 @@ export default {
         return new Response("unauthorized", { status: 401 });
       }
     }
-    const node = env.EXIT.getByName("exit");
+    const node = env.NODE.getByName("main");
     // /tailnet?url=http://host:port/path fetches a tailnet URL via the DO.
     if (url.pathname === "/tailnet") {
       return node.tailnetFetch(url.searchParams.get("url"));

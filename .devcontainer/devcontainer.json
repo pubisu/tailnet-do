@@ -6,6 +6,7 @@
 	"image": "mcr.microsoft.com/devcontainers/typescript-node:5-26-trixie",
 	"features": {
 		"ghcr.io/devcontainers/features/go:1": {},
+		"ghcr.io/devcontainers/features/rust:1": {},
 		"ghcr.io/devcontainers-extra/features/tailscale:1": {}
 	},
 

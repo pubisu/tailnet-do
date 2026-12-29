@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:25:16 +0000
+Subject: ts_control: tell apart why control didn't register a node
+
+A response without MachineAuthorized was taken for a rejected auth key,
+and one with it for a success, even with an error, a login URL or an
+expired node key in it. Check those first, as the Go client does.
+
+diff --git a/crates/control_plane/ts_control/src/client/register.rs b/crates/control_plane/ts_control/src/client/register.rs
+index 1489727d3e8718dca8f7ae0100e42eb0e7038407..dc19e213363889255b85b21be412e23e7b48e1f8 100644
+--- a/crates/control_plane/ts_control/src/client/register.rs
++++ b/crates/control_plane/ts_control/src/client/register.rs
+@@ -14,10 +14,18 @@ pub enum RegistrationError {
+     /// The machine's keys weren't authorized to join the tailnet.
+     ///
+     /// The contained URL, if present, may be visited by the user in a browser to interactively
+-    /// authenticate the machine.
++    /// authenticate the machine. Without one, an admin has to approve the machine.
+     #[error("machine was not authorized by control to join tailnet")]
+     MachineNotAuthorized(Option<Url>),
+ 
++    /// Control refused the registration, for example because the auth key is not valid.
++    #[error("control refused the registration: {0}")]
++    Refused(String),
++
++    /// The node key has expired.
++    #[error("the node key has expired")]
++    NodeKeyExpired,
++
+     /// A network error occurred. Retrying later may resolve the problem.
+     #[error("Network error")]
+     NetworkError,
+@@ -89,6 +97,12 @@ impl From<RegistrationError> for crate::Error {
+                 crate::InternalErrorKind::MachineAuthorization,
+                 crate::Operation::Registration,
+             ),
++            RegistrationError::Refused(_) | RegistrationError::NodeKeyExpired => {
++                crate::Error::Internal(
++                    crate::InternalErrorKind::MachineAuthorization,
++                    crate::Operation::Registration,
++                )
++            }
+             RegistrationError::Internal(k) => {
+                 crate::Error::Internal(k.into(), crate::Operation::Registration)
+             }
+@@ -189,14 +203,18 @@ pub async fn register(
+ 
+     let register_resp: RegisterResponse = serde_json::from_str(body)?;
+ 
+-    if !register_resp.machine_authorized {
+-        if !register_resp.auth_url.is_empty() {
+-            Err(RegistrationError::MachineNotAuthorized(Some(
+-                register_resp.auth_url.parse()?,
+-            )))
+-        } else {
+-            Err(RegistrationError::MachineNotAuthorized(None))
+-        }
++    // `machine_authorized` is only about the approval by an admin. An approved machine can still
++    // have to log in, so look at the rest first, in the order of the Go client.
++    if !register_resp.error.is_empty() {
++        Err(RegistrationError::Refused(register_resp.error.to_owned()))
++    } else if register_resp.node_key_expired {
++        Err(RegistrationError::NodeKeyExpired)
++    } else if !register_resp.auth_url.is_empty() {
++        Err(RegistrationError::MachineNotAuthorized(Some(
++            register_resp.auth_url.parse()?,
++        )))
++    } else if !register_resp.machine_authorized {
++        Err(RegistrationError::MachineNotAuthorized(None))
+     } else {
+         Ok(())
+     }
+diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
+index 06e80b9d119ad8bb364cc82ac87e886e5d58976e..d83305e7a9d8af7c6fed59b9da5cbbc481fa50e4 100644
+--- a/crates/ts_runtime/src/control_runner.rs
++++ b/crates/ts_runtime/src/control_runner.rs
+@@ -386,8 +386,12 @@ impl Message<RegisterResult> for ControlRunner {
+ 
+         let conn = match msg.0 {
+             Ok(conn) => conn,
+-            Err(RegistrationError::MachineNotAuthorized(None)) => {
+-                tracing::error!("auth key rejected");
++            Err(
++                e @ (RegistrationError::MachineNotAuthorized(None)
++                | RegistrationError::Refused(_)
++                | RegistrationError::NodeKeyExpired),
++            ) => {
++                tracing::error!(error = %e, "auth key rejected");
+                 self.state
+                     .update(RegState::AuthKeyRejected, AuthResponse::KeyRejected);
+ 

@@ -1,100 +1,28 @@
 // tailnet-do: put a Durable Object on a Tailscale tailnet.
 //
-// The Go engine (Tailscale's userspace client compiled to wasm) is loaded once
-// per isolate and can host several nodes, one per Durable Object instance.
+// The engine, tailscale-rs compiled to wasm, is loaded once per isolate and can
+// host several nodes, one per Durable Object instance.
 
 import { DurableObject } from "cloudflare:workers";
-import { connect as cfConnect } from "cloudflare:sockets";
 
-import "./wasm_exec.js";
-import engineWasm from "./tailnet.wasm";
+import { Node, setLog } from "./engine/index_bg.js";
 import { authKeyMinter } from "./federation.js";
 
-const DEFAULT_DOH = "https://cloudflare-dns.com/dns-query";
 const KEEPALIVE_MS = 20_000;
 
-// ---- engine (one per isolate) ------------------------------------------
+// ---- engine logs ----------------------------------------------------------
 
-let enginePromise = null;
 const logSinks = new Set();
 
-function loadEngine(options = {}) {
-  if (enginePromise) {
-    return enginePromise;
-  }
-  enginePromise = (async () => {
-    const go = new Go();
-    // Go's stdout/stderr: forward to console. Engine logs use host.log instead.
-    const decoder = new TextDecoder();
-    let partial = "";
-    globalThis.fs.writeSync = (fd, buf) => {
-      partial += decoder.decode(buf);
-      const nl = partial.lastIndexOf("\n");
-      if (nl !== -1) {
-        for (const line of partial.slice(0, nl).split("\n")) emitLog(line);
-        partial = partial.slice(nl + 1);
-      }
-      return buf.length;
-    };
-    const instance = await WebAssembly.instantiate(engineWasm, go.importObject);
-    go.run(instance).catch((e) => emitLog(`tailnet engine crashed: ${e}`));
-    const api = globalThis.__tailnet;
-    if (!api) throw new Error("tailnet engine failed to start");
-    const doh = options.dohURL ?? DEFAULT_DOH;
-    api.init({
-      log: emitLog,
-      dialTCP: hostDialTCP,
-      dnsQuery: (q) => dohQuery(doh, q),
-    });
-    return api;
-  })();
-  return enginePromise;
-}
-
-function emitLog(line) {
+setLog((line) => {
   if (logSinks.size === 0) {
     console.log(line);
     return;
   }
   for (const sink of logSinks) sink(line);
-}
+});
 
-async function hostDialTCP(hostname, port) {
-  const sock = cfConnect({ hostname, port }, { allowHalfOpen: true });
-  await sock.opened;
-  return streamsToSock(sock.readable, sock.writable, () => sock.close());
-}
-
-async function dohQuery(url, q) {
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/dns-message", accept: "application/dns-message" },
-    body: q,
-  });
-  if (!r.ok) throw new Error(`DoH ${r.status}`);
-  return new Uint8Array(await r.arrayBuffer());
-}
-
-// ---- socket adapters ------------------------------------------------------
-
-// JS streams -> engine sock object.
-function streamsToSock(readable, writable, close) {
-  const reader = readable.getReader();
-  const writer = writable.getWriter();
-  return {
-    async read() {
-      const { value, done } = await reader.read();
-      return done ? null : value;
-    },
-    write: (bytes) => writer.write(bytes),
-    closeWrite: () => writer.close().catch(() => { }),
-    close: () => {
-      try {
-        close();
-      } catch { }
-    },
-  };
-}
+// ---- socket adapter -------------------------------------------------------
 
 // Engine sock object -> Socket shaped like cloudflare:sockets.
 function sockToSocket(sock) {
@@ -165,9 +93,6 @@ export class Tailnet {
    *   controlURL      Control server (Headscale etc.). Defaults to Tailscale.
    *   ephemeral       Remove the device when it goes offline.
    *   tags            ACL tags to advertise, e.g. ["tag:do"].
-   *   exitNode        Advertise as an exit node.
-   *   advertiseRoutes Extra subnet routes to advertise.
-   *   dohURL          DoH upstream for exit-node DNS.
    *   keepAlive       Keep the object in memory with an alarm (default true).
    *                   Your alarm() must call tailnet.alarm() if you set your own.
    *   statePrefix     Storage key prefix for Tailscale state (default "tailnet:").
@@ -184,22 +109,23 @@ export class Tailnet {
   }
 
   static async #create(ctx, options) {
+    if (options.exitNode || options.advertiseRoutes?.length) {
+      // It was possible once. Don't come up as a node that forwards nothing.
+      throw new Error("tailnet: exitNode and advertiseRoutes are not supported anymore");
+    }
     const getAuthKey = options.authKey ? null : authKeyMinter(options);
-    const api = await loadEngine(options);
     if (options.onLog) {
       logSinks.add(options.onLog);
     }
     const kv = ctx.storage.kv;
     const prefix = options.statePrefix ?? "tailnet:";
     const t = new Tailnet(ctx, options);
-    t.#node = api.newNode({
+    t.#node = new Node({
       authKey: options.authKey ?? "",
       getAuthKey,
       hostname: options.hostname ?? "",
       controlURL: options.controlURL ?? "",
       ephemeral: !!options.ephemeral,
-      exitNode: !!options.exitNode,
-      advertiseRoutes: options.advertiseRoutes ?? [],
       tags: options.tags ?? [],
       getState: (k) => kv.get(prefix + k) ?? null,
       setState: (k, v) => kv.put(prefix + k, v),
@@ -210,7 +136,6 @@ export class Tailnet {
         }
       },
     });
-    await t.#node.started;
     if (t.#keepAlive) {
       await t.alarm();
     }
@@ -228,7 +153,7 @@ export class Tailnet {
     this.#keepAlive = options.keepAlive ?? true;
   }
 
-  /** Current state: { state, name, addrs, peers, loginURL? }. */
+  /** Current state: { state, name, addrs, loginURL?, error? }. */
   status() {
     return { ...this.#status, ...this.#node.status() };
   }
@@ -260,7 +185,7 @@ export class Tailnet {
     return sockToSocket(await this.#node.dial(addr));
   }
 
-  /** fetch() over the tailnet. Bodies are buffered. */
+  /** fetch() over the tailnet, for http:// URLs. Bodies are buffered. */
   async fetch(input, init) {
     const request = new Request(input, init);
     const res = await this.#node.fetch(await requestToEngine(request));
@@ -282,7 +207,7 @@ export class Tailnet {
 
   /**
    * Serve HTTP on a tailnet port. handler(request, whois) returns a Response.
-   * whois is { loginName, displayName, nodeName, tags, addr } for the caller.
+   * whois is { nodeName, tags, addr } for the caller.
    */
   serve(port, handler) {
     this.#node.serveHTTP(port, async (req, who) => {
@@ -304,12 +229,8 @@ export class Tailnet {
   }
 
   /** Identity of a tailnet peer by "ip:port", or null. */
-  whois(addr) {
+  async whois(addr) {
     return this.#node.whois(addr);
-  }
-
-  async logout() {
-    await this.#node.logout();
   }
 
   /** Call from your Durable Object's alarm() if you define one. */

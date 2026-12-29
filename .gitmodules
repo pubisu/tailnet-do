@@ -1,10 +1,5 @@
-[submodule "vendor/tailscale"]
-	path = vendor/tailscale
-	url = https://github.com/tailscale/tailscale.git
-	shallow = true
-	ignore = dirty
-[submodule "vendor/websocket"]
-	path = vendor/websocket
-	url = https://github.com/coder/websocket.git
+[submodule "vendor/tailscale-rs"]
+	path = vendor/tailscale-rs
+	url = https://github.com/tailscale/tailscale-rs.git
 	shallow = true
 	ignore = dirty
