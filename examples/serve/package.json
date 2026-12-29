@@ -1,5 +1,5 @@
 {
-  "name": "tailnet-do-example-exit-node",
+  "name": "tailnet-do-example-serve",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,0 +1,8 @@
+{
+  "name": "engine-test",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["new_module_registry"],
+  "durable_objects": { "bindings": [{ "name": "NODE", "class_name": "Node" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Node"] }]
+}

@@ -1,0 +1,48 @@
+[package]
+name = "tailnet"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+js-sys = "0.3"
+serde_json = "1"
+tailscale = { path = "../vendor/tailscale-rs" }
+tokio = { version = "1.55", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+ts_control = { path = "../vendor/tailscale-rs/crates/control_plane/ts_control" }
+url = "2"
+wasm-bindgen = "0.2.131"
+wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3", features = [
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultController",
+    "Request",
+    "RequestInit",
+    "Response",
+    "ResponseInit",
+    "WritableStream",
+] }
+worker = { version = "0.10.0", features = ["experimental_tokio"] }
+
+[features]
+# Only for test/, whose control server and relay have no real certificates.
+insecure-for-tests = ["ts_control/insecure-derp", "ts_control/insecure-keyfetch"]
+
+[profile.release]
+opt-level = "s"
+# No lto: it crashes the pinned compiler.
+
+# Tokio 1.55.0 can't look up names on Emscripten yet. This is that release plus
+# https://github.com/tokio-rs/tokio/pull/8920 (tag 1.55.0-cf.emscripten), as in
+# the workers-rs examples.
+[patch.crates-io]
+tokio = { git = "https://github.com/guybedford/tokio", rev = "ff29fe5942145d1a996a39855683cb49278354f8" }

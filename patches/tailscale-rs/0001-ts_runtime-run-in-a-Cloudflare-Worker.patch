@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:20:02 +0000
+Subject: ts_runtime: run in a Cloudflare Worker
+
+Workers have one thread and no UDP sockets. Ask Tokio for its
+current-thread runtime only, and don't start the actors that bind UDP
+sockets for direct connections and STUN: they panic there.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 4a6a3b9b4869b66f67b12607f57f8f557da89d96..048f7a0a787079e5c38458437973760934d19848 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -98,7 +98,7 @@ smallvec = "1.15"
+ static_assertions = "1.1"
+ smoltcp = { version = "0.14", default-features = false }
+ thiserror = { version = "2", default-features = false }
+-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
++tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+ tokio-util = { version = "0.7", default-features = false }
+ tokio-stream = { version = "0.1", default-features = false }
+ tracing = { version = "0.1", default-features = false, features = ["attributes"] }
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index a70400a1d2186898cfed85ff7ee7a927b51266f8..1442615fe5a61dc26611902bdd84c4979006f9cd 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -16,12 +16,14 @@ use crate::{
+ pub mod control_runner;
+ mod dataplane;
+ mod derp_latency;
++#[cfg_attr(target_os = "emscripten", allow(dead_code))]
+ mod direct;
+ mod disco;
+ mod env;
+ mod error;
+ mod kv;
+ mod multiderp;
++#[cfg_attr(target_os = "emscripten", allow(dead_code))]
+ mod netmon;
+ mod netstack_actor;
+ mod packetfilter;
+@@ -31,6 +33,7 @@ mod registry;
+ mod retained_bus;
+ mod route_updater;
+ mod src_filter;
++#[cfg_attr(target_os = "emscripten", allow(dead_code))]
+ mod stunner;
+ mod task;
+ 
+@@ -86,6 +89,8 @@ impl kameo::Actor for Runtime {
+         disco::Disco::supervise(&slf, env.clone()).spawn().await;
+ 
+         Multiderp::supervise(&slf, env.clone()).spawn().await;
++        // Workers have no UDP, so an Emscripten build reaches every peer through DERP.
++        #[cfg(not(target_os = "emscripten"))]
+         direct::DirectActor::supervise(&slf, env.clone())
+             .spawn()
+             .await;
+@@ -99,6 +104,7 @@ impl kameo::Actor for Runtime {
+         src_filter::SourceFilterUpdater::supervise(&slf, env.clone())
+             .spawn()
+             .await;
++        #[cfg(not(target_os = "emscripten"))]
+         stunner::Stunner::supervise(&slf, env.clone()).spawn().await;
+         path_discoverer::PathDiscoverer::supervise(&slf, env.clone())
+             .spawn()

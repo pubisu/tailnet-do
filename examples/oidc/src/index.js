@@ -4,7 +4,7 @@ import { TailnetObject } from "../../../src/index.js";
 // takes TS_OIDC, TS_CLIENT_ID, TS_TAGS and TS_HOSTNAME from cloudflare.config.ts.
 export class OidcNode extends TailnetObject {
   async onTailnet(tailnet) {
-    tailnet.serve(80, (request, who) => new Response(`hello ${who?.displayName ?? "stranger"}\n`));
+    tailnet.serve(80, (request, who) => new Response(`hello ${who?.nodeName ?? "stranger"}\n`));
   }
 }
 

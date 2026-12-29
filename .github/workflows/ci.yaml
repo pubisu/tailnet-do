@@ -10,6 +10,24 @@ permissions:
   contents: read
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm run build
+      - name: Build the examples
+        run: |
+          for example in examples/*/; do
+            (cd "$example" && npm ci && npm run build)
+          done
+
+  # In workerd, on a tailnet on localhost
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -19,18 +37,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          go-version-file: test/testnet/go.mod
+          cache-dependency-path: test/testnet/go.sum
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      - run: npm run build:test
+      - run: npm ci
+        working-directory: test
       - run: npm test
-      - run: npm run build
-      - name: Vet the engine
-        working-directory: go
-        run: GOOS=js GOARCH=wasm go vet -tags "$(cat tags.txt)" .
-      - name: Build the examples
-        run: |
-          for example in examples/*/; do
-            (cd "$example" && npm ci && npm run build)
-          done

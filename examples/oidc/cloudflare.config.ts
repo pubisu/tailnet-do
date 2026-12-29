@@ -7,6 +7,7 @@ export default defineConfig({
     name: "tailnet-oidc",
     entrypoint: "src/index.js",
     compatibilityDate: "2026-10-01",
+    compatibilityFlags: ["new_module_registry"], // for the engine
     env: {
       NODE: bindings.durableObject({ worker: "tailnet-oidc", exportName: "OidcNode" }),
       // Signs the tokens that Tailscale trades for an auth key. Tailscale picks

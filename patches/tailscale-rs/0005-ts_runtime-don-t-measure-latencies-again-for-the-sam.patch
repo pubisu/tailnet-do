@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:35:56 +0000
+Subject: ts_runtime: don't measure latencies again for the same DERP map
+
+Control may send the map along with any update. Each one set off a round
+of measurements, whose results go to control, which then updates the
+other nodes. Two of these nodes kept each other busy without end.
+
+diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
+index d83305e7a9d8af7c6fed59b9da5cbbc481fa50e4..9736803d3971d4e39c86f630f143c00c220150f9 100644
+--- a/crates/ts_runtime/src/control_runner.rs
++++ b/crates/ts_runtime/src/control_runner.rs
+@@ -333,6 +333,23 @@ impl ControlRunner {
+         f(request).await
+     }
+ 
++    /// Report whether `derp_map` is the one in the store.
++    ///
++    /// Storing it again would set off another round of latency measurements. Their results go to
++    /// control, which may send the map along as it tells the other nodes, which measure again...
++    fn has_derp_map(&self, derp_map: &ts_control::DerpMap) -> bool {
++        self.params.env.kv_store().DerpMap.with_iter(KV_OWNER, |stored| {
++            let mut n = 0;
++            for (id, region) in stored {
++                if derp_map.get(id) != Some(region) {
++                    return false;
++                }
++                n += 1;
++            }
++            n == derp_map.len()
++        })
++    }
++
+     async fn update_map_request(&self) {
+         let RegState::Registered(conn) = &self.state else {
+             tracing::debug!("attempt to update map request while not registered");
+@@ -476,7 +493,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+             self.self_node = Some(node.clone());
+         }
+ 
+-        if let Some(derp_map) = &msg.derp {
++        if let Some(derp_map) = &msg.derp
++            && !self.has_derp_map(derp_map)
++        {
+             let mut txn = self.params.env.kv_store().begin_transaction(KV_OWNER);
+             txn.DerpMap.clear();
+             for (id, region) in derp_map {

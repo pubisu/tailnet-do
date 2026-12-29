@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:43:55 +0000
+Subject: ts_derp, ts_runtime: connect again when a relay is lost
+
+The first error on a connection to a DERP server ended its task for
+good, and one that couldn't be reached caused a panic. A node that has
+only DERP was then offline until it restarted, but still looked fine.
+
+Connect again instead, with a growing delay. Also notice a server that
+has gone silent, with the time limit of the Go client.
+
+diff --git a/crates/net/underlay/ts_derp/Cargo.toml b/crates/net/underlay/ts_derp/Cargo.toml
+index af3ca41fc946aa02a688fa0ddf58c64dae0af3df..8e57b5c4252521cf6b1ce4ae7667c259e709594b 100644
+--- a/crates/net/underlay/ts_derp/Cargo.toml
++++ b/crates/net/underlay/ts_derp/Cargo.toml
+@@ -27,7 +27,7 @@ hex.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
+ thiserror.workspace = true
+-tokio.workspace = true
++tokio = { workspace = true, features = ["time"] }
+ tokio-util.workspace = true
+ tracing.workspace = true
+ url.workspace = true
+diff --git a/crates/net/underlay/ts_derp/src/client.rs b/crates/net/underlay/ts_derp/src/client.rs
+index 726ddb6d1df211f378a90d5482086197be985e57..f327d3f09e8a18fbb27fb349a43d2c4119390488 100644
+--- a/crates/net/underlay/ts_derp/src/client.rs
++++ b/crates/net/underlay/ts_derp/src/client.rs
+@@ -5,6 +5,7 @@ use futures::{SinkExt, StreamExt};
+ use tokio::{
+     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
+     sync::Mutex,
++    time::{Duration, Instant, timeout_at},
+ };
+ use tokio_util::codec::{FramedRead, FramedWrite};
+ use ts_http_util::Client as _;
+@@ -23,9 +24,13 @@ type DefaultIo = ts_http_util::Upgraded;
+ /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
+ pub type DefaultClient = Client<DefaultIo>;
+ 
++/// How long a DERP server may be silent. It sends a KeepAlive about once a minute.
++const RECV_TIMEOUT: Duration = Duration::from_secs(120);
++
+ /// Single-region DERP client.
+ pub struct Client<Io> {
+-    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
++    /// The connection, and when the server has to have sent the next frame.
++    read_conn: Mutex<(FramedRead<ReadHalf<Io>, frame::Codec>, Instant)>,
+     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
+ }
+ 
+@@ -34,7 +39,10 @@ pub struct Client<Io> {
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
++    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
++        .await
++        .map_err(std::io::Error::other)?
++    else {
+         return Ok(None);
+     };
+ 
+@@ -112,7 +120,7 @@ where
+         tracing::trace!(server_info = ?info);
+ 
+         Ok(Self {
+-            read_conn: Mutex::new(fr),
++            read_conn: Mutex::new((fr, Instant::now() + RECV_TIMEOUT)),
+             write_conn: Mutex::new(fw),
+         })
+     }
+@@ -157,10 +165,16 @@ where
+ 
+         loop {
+             let frame = {
+-                let mut r = self.read_conn.lock().await;
+-                r.next().await.ok_or_else(|| {
+-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
+-                })??
++                // The deadline outlives this future, which the caller may drop to send something.
++                let (r, deadline) = &mut *self.read_conn.lock().await;
++                let frame = timeout_at(*deadline, r.next())
++                    .await
++                    .map_err(std::io::Error::from)?
++                    .ok_or_else(|| {
++                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
++                    })??;
++                *deadline = Instant::now() + RECV_TIMEOUT;
++                frame
+             };
+             let frame = frame.get();
+ 
+@@ -214,7 +228,9 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.unwrap();
++        let conn = connect(region)
++            .await?
++            .ok_or_else(|| std::io::Error::other("no derp server in the region is reachable"))?;
+ 
+         Client::handshake(conn, node_keypair).await
+     }
+diff --git a/crates/ts_runtime/src/multiderp/uniderp.rs b/crates/ts_runtime/src/multiderp/uniderp.rs
+index e0f8af36f51a418df0124b831e8fd791422669cd..bc5da614107f6d35098943a999ab7330d5b6bcab 100644
+--- a/crates/ts_runtime/src/multiderp/uniderp.rs
++++ b/crates/ts_runtime/src/multiderp/uniderp.rs
+@@ -69,9 +69,7 @@ impl Uniderp {
+ }
+ 
+ async fn start_runner(mut runner: Runner) {
+-    if let Err(e) = runner.run().await {
+-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
+-    }
++    runner.run().await;
+ }
+ 
+ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("uniderp");
+@@ -221,16 +219,39 @@ struct Runner {
+ 
+ impl Runner {
+     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
++    const SEND_TIMEOUT: Duration = Duration::from_secs(10);
++    const MIN_RETRY: Duration = Duration::from_millis(250);
++    const MAX_RETRY: Duration = Duration::from_secs(30);
+ 
+     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
+-    async fn run(&mut self) -> Result<(), ts_derp::Error> {
++    async fn run(&mut self) {
++        let mut wait = Self::MIN_RETRY;
++
+         loop {
+             let pending = self.wait_for_activity().await;
+-            let transport = self.connect(pending).await?;
+-            self.run_transport(transport).await?;
++            let start = Instant::now();
++
++            if let Err(error) = self.run_once(pending).await {
++                // The connection worked for a while, so this is a new problem.
++                if start.elapsed() > Self::MAX_RETRY {
++                    wait = Self::MIN_RETRY;
++                }
++
++                tracing::warn!(%error, "derp connection failed, connecting again in {wait:?}");
++                tokio::time::sleep(wait).await;
++                wait = (wait * 2).min(Self::MAX_RETRY);
++            }
+         }
+     }
+ 
++    async fn run_once(
++        &mut self,
++        pending: Option<(DynEndpoint, Vec<PacketMut>)>,
++    ) -> Result<(), ts_derp::Error> {
++        let transport = self.connect(pending).await?;
++        self.run_transport(transport).await
++    }
++
+     #[tracing::instrument(skip_all, level = "trace")]
+     async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+         tracing::trace!("waiting for packet activity or for this to become home derp");
+@@ -311,7 +332,9 @@ impl Runner {
+ 
+                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
+ 
+-                    transport.send([(ep, pkts)]).await?;
++                    tokio::time::timeout(Self::SEND_TIMEOUT, transport.send([(ep, pkts)]))
++                        .await
++                        .map_err(std::io::Error::from)??;
+                 },
+ 
+                 _ = option_timeout(inactivity_timeout) => {

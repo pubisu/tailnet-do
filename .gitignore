@@ -1,6 +1,8 @@
 node_modules/
 .wrangler/
-src/tailnet.wasm
+rust/target/
+src/engine/
+test/build/
 .dev.vars
 .cloudflare/
 .DS_Store

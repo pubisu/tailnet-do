@@ -9,14 +9,13 @@
   },
   "files": [
     "src/index.js",
-    "src/federation.js",
-    "src/wasm_exec.js",
-    "src/tailnet.wasm"
+    "src/engine/"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "cd test && npm test",
     "patch": "./scripts/apply-patches.sh",
-    "build": "./scripts/apply-patches.sh && ./scripts/build-wasm.sh"
+    "build": "./scripts/apply-patches.sh && ./scripts/build-engine.sh",
+    "build:test": "./scripts/apply-patches.sh && ./scripts/build-engine.sh test/build/src/engine --features insecure-for-tests"
   },
   "license": "MIT"
 }

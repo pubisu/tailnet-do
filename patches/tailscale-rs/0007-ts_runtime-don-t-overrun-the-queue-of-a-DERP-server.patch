@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 08:03:14 +0000
+Subject: ts_runtime: don't overrun the queue of a DERP server
+
+A DERP server drops packets for a client that has 32 of them waiting.
+Without congestion control, each connection sent its whole 64 KiB window
+at once, and again after the losses. Transfers of 200 KB between two of
+these nodes never finished.
+
+Use CUBIC, which smoltcp comes with, and windows that fit the queue.
+
+diff --git a/crates/net/overlay/ts_netstack_smoltcp/Cargo.toml b/crates/net/overlay/ts_netstack_smoltcp/Cargo.toml
+index dcd7f348ee5553a30a72bfd49669d2e3ee2d3903..34235d5f73056edb4e1e9914067f93f7bab54f08 100644
+--- a/crates/net/overlay/ts_netstack_smoltcp/Cargo.toml
++++ b/crates/net/overlay/ts_netstack_smoltcp/Cargo.toml
+@@ -78,7 +78,8 @@ features = [
+ ]
+ 
+ [features]
+-std = []
++# smoltcp uses CUBIC by default if it has it, and that needs std.
++std = ["smoltcp/std", "smoltcp/socket-tcp-cubic"]
+ 
+ tokio = ["dep:tokio", "std"]
+ futures-io = ["dep:futures-io", "std"]
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index 1442615fe5a61dc26611902bdd84c4979006f9cd..44147dcb48bc5cae3c24d7b982c698c9124787e7 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -123,7 +123,9 @@ impl kameo::Actor for Runtime {
+             (
+                 env.clone(),
+                 netstack::netcore::Config {
+-                    tcp_buffer_size: 64 * 1024,
++                    // A DERP server drops packets for a client that has 32 of them waiting. A full
++                    // window has to fit in there, with room for ACKs.
++                    tcp_buffer_size: 32 * 1024,
+                     command_channel_capacity: Some(128),
+                     ..Default::default()
+                 },
