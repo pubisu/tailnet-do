@@ -16,7 +16,8 @@ const KEEPALIVE_MS = 20_000;
 // ---- engine (one per isolate) ------------------------------------------
 
 let enginePromise = null;
-const logSinks = new Set();
+let nodes = new WeakMap(); // DurableObjectState -> Promise<Tailnet>
+const logSinks = new Map(); // Durable Object ID -> onLog
 
 function loadEngine(options = {}) {
   if (enginePromise) {
@@ -37,7 +38,14 @@ function loadEngine(options = {}) {
       return buf.length;
     };
     const instance = await WebAssembly.instantiate(engineWasm, go.importObject);
-    go.run(instance).catch((e) => emitLog(`tailnet engine crashed: ${e}`));
+    // The engine never ends by itself. If it does, it has crashed, and its nodes
+    // are gone too: forget them all, so that the next use starts fresh ones.
+    const crashed = (e) => {
+      enginePromise = null;
+      nodes = new WeakMap();
+      emitLog(`tailnet engine crashed: ${e ?? "see the log above"}`);
+    };
+    go.run(instance).then(() => crashed(), crashed);
     const api = globalThis.__tailnet;
     if (!api) throw new Error("tailnet engine failed to start");
     const doh = options.dohURL ?? DEFAULT_DOH;
@@ -48,6 +56,9 @@ function loadEngine(options = {}) {
     });
     return api;
   })();
+  enginePromise.catch(() => {
+    enginePromise = null;
+  });
   return enginePromise;
 }
 
@@ -56,7 +67,13 @@ function emitLog(line) {
     console.log(line);
     return;
   }
-  for (const sink of logSinks) sink(line);
+  for (const sink of logSinks.values()) {
+    try {
+      sink(line);
+    } catch (e) {
+      console.error("tailnet: onLog failed:", e);
+    }
+  }
 }
 
 async function hostDialTCP(hostname, port) {
@@ -70,6 +87,7 @@ async function dohQuery(url, q) {
     method: "POST",
     headers: { "content-type": "application/dns-message", accept: "application/dns-message" },
     body: q,
+    signal: AbortSignal.timeout(5_000),
   });
   if (!r.ok) throw new Error(`DoH ${r.status}`);
   return new Uint8Array(await r.arrayBuffer());
@@ -96,11 +114,15 @@ function streamsToSock(readable, writable, close) {
   };
 }
 
-// Engine sock object -> Socket shaped like cloudflare:sockets.
-function sockToSocket(sock) {
+// Engine sock object -> Socket shaped like cloudflare:sockets. As there, the
+// socket closes when the peer hangs up, unless allowHalfOpen keeps the writable
+// side open until it is closed as well.
+function sockToSocket(sock, allowHalfOpen) {
   let resolveClosed;
   const closed = new Promise((r) => (resolveClosed = r));
   let done = false;
+  let readEnded = false;
+  let writeEnded = false;
   const finish = () => {
     if (!done) {
       done = true;
@@ -111,11 +133,18 @@ function sockToSocket(sock) {
   const readable = new ReadableStream({
     async pull(controller) {
       try {
-        const chunk = await sock.read();
-        if (chunk === null) {
-          controller.close();
-        } else if (chunk.byteLength > 0) {
+        let chunk;
+        do {
+          chunk = done ? null : await sock.read();
+        } while (chunk?.byteLength === 0);
+        if (chunk) {
           controller.enqueue(chunk);
+          return;
+        }
+        controller.close();
+        readEnded = true;
+        if (writeEnded || !allowHalfOpen) {
+          finish();
         }
       } catch (e) {
         controller.error(e);
@@ -125,8 +154,25 @@ function sockToSocket(sock) {
     cancel: finish,
   });
   const writable = new WritableStream({
-    write: (chunk) => sock.write(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)),
-    close: () => sock.closeWrite(),
+    async write(chunk) {
+      if (done) {
+        throw new Error("the socket is closed");
+      }
+      try {
+        await sock.write(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+      } catch (e) {
+        finish();
+        throw e;
+      }
+    },
+    close: () => {
+      writeEnded = true;
+      if (readEnded) {
+        finish();
+      } else if (!done) {
+        sock.closeWrite();
+      }
+    },
     abort: finish,
   });
   return {
@@ -140,12 +186,16 @@ function sockToSocket(sock) {
 
 async function requestToEngine(request) {
   const body = request.body ? new Uint8Array(await request.arrayBuffer()) : null;
-  return { method: request.method, url: request.url, headers: [...request.headers], body };
+  return {
+    method: request.method,
+    url: request.url,
+    headers: [...request.headers],
+    body,
+    redirect: request.redirect,
+  };
 }
 
 // ---- Tailnet ------------------------------------------------------------
-
-const nodes = new WeakMap(); // DurableObjectState -> Promise<Tailnet>
 
 export class Tailnet {
   /**
@@ -167,18 +217,24 @@ export class Tailnet {
    *   tags            ACL tags to advertise, e.g. ["tag:do"].
    *   exitNode        Advertise as an exit node.
    *   advertiseRoutes Extra subnet routes to advertise.
-   *   dohURL          DoH upstream for exit-node DNS.
+   *   dohURL          DoH upstream for exit-node DNS. Shared by all nodes in the
+   *                   isolate: the first one to start sets it.
    *   keepAlive       Keep the object in memory with an alarm (default true).
    *                   Your alarm() must call tailnet.alarm() if you set your own.
    *   statePrefix     Storage key prefix for Tailscale state (default "tailnet:").
-   *   onLog(line)     Receive engine logs.
+   *   onLog(line)     Receive engine logs, instead of the console. They are about
+   *                   every node in the isolate.
    */
   static start(ctx, options = {}) {
     let p = nodes.get(ctx);
     if (!p) {
       p = Tailnet.#create(ctx, options);
       nodes.set(ctx, p);
-      p.catch(() => nodes.delete(ctx));
+      p.catch(() => {
+        if (nodes.get(ctx) === p) {
+          nodes.delete(ctx);
+        }
+      });
     }
     return p;
   }
@@ -187,7 +243,7 @@ export class Tailnet {
     const getAuthKey = options.authKey ? null : authKeyMinter(options);
     const api = await loadEngine(options);
     if (options.onLog) {
-      logSinks.add(options.onLog);
+      logSinks.set(ctx.id.toString(), options.onLog);
     }
     const kv = ctx.storage.kv;
     const prefix = options.statePrefix ?? "tailnet:";
@@ -205,6 +261,10 @@ export class Tailnet {
       setState: (k, v) => kv.put(prefix + k, v),
       onStatus: (s) => {
         Object.assign(t.#status, s);
+        if (s.state === "Running") {
+          delete t.#status.loginURL;
+          delete t.#status.error;
+        }
         for (const fn of t.#statusListeners) {
           fn(t.status());
         }
@@ -254,10 +314,17 @@ export class Tailnet {
     });
   }
 
-  /** Open a TCP connection to a tailnet host ("host:port", MagicDNS names work). */
-  async connect(address) {
-    const addr = typeof address === "string" ? address : `${address.hostname}:${address.port}`;
-    return sockToSocket(await this.#node.dial(addr));
+  /**
+   * Open a TCP connection to a tailnet host ("host:port", MagicDNS names work).
+   * With allowHalfOpen, you can still write after the peer has hung up its side.
+   */
+  async connect(address, { allowHalfOpen = false } = {}) {
+    let addr = address;
+    if (typeof address !== "string") {
+      const { hostname, port } = address;
+      addr = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]:${port}` : `${hostname}:${port}`;
+    }
+    return sockToSocket(await this.#node.dial(addr), allowHalfOpen);
   }
 
   /** fetch() over the tailnet. Bodies are buffered. */
@@ -270,10 +337,13 @@ export class Tailnet {
     });
   }
 
-  /** Accept raw TCP connections on a tailnet port: onSocket(socket, whois). */
+  /**
+   * Accept raw TCP connections on a tailnet port: onSocket(socket, whois). The
+   * socket stays open until both sides are closed, so close yours when done.
+   */
   listen(port, onSocket) {
     this.#node.listen(port, (sock, who) => {
-      return onSocket(sockToSocket(sock), who)
+      return onSocket(sockToSocket(sock, true), who)
     });
     return {
       close: () => this.#node.unlisten(port),
@@ -349,19 +419,32 @@ export class TailnetObject extends DurableObject {
   async onTailnet(tailnet) {}
 
   async tailnet() {
-    if (!this.__tailnetPromise) {
-      this.__tailnetPromise = Tailnet.start(this.ctx, this.tailnetOptions()).then(async (t) => {
+    // The node is also gone after the engine has crashed.
+    if (!this.__tailnetPromise || !nodes.has(this.ctx)) {
+      const p = Tailnet.start(this.ctx, this.tailnetOptions()).then(async (t) => {
         await this.onTailnet(t);
         return t;
       });
-      this.__tailnetPromise.catch(() => (this.__tailnetPromise = null));
+      this.__tailnetPromise = p;
+      p.catch(() => {
+        if (this.__tailnetPromise === p) {
+          this.__tailnetPromise = null;
+        }
+      });
     }
     return this.__tailnetPromise;
   }
 
   async alarm() {
-    const t = await this.tailnet();
-    await t.alarm();
+    try {
+      const t = await this.tailnet();
+      await t.alarm();
+    } catch (e) {
+      // Don't throw: Cloudflare drops an alarm that keeps failing, and then
+      // nothing would bring the node back.
+      console.error("tailnet: the node didn't start, trying again:", e);
+      await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
+    }
   }
 
   /** RPC: node status. */

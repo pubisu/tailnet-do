@@ -116,6 +116,22 @@ func promise(f func() (any, error)) js.Value {
 	return js.Global().Get("Promise").New(exec)
 }
 
+// call invokes a JS function and returns its exception, if any, as an error.
+// Unhandled, an exception is a Go panic, which ends the engine and with it every
+// node in the isolate.
+func call(f js.Value, args ...any) (v js.Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			e, ok := r.(js.Error)
+			if !ok {
+				panic(r)
+			}
+			err = e
+		}
+	}()
+	return f.Invoke(args...), nil
+}
+
 func toJSBytes(b []byte) js.Value {
 	u := js.Global().Get("Uint8Array").New(len(b))
 	js.CopyBytesToJS(u, b)
@@ -195,12 +211,20 @@ func (c *jsConn) SetDeadline(time.Time) error      { return nil }
 func (c *jsConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *jsConn) SetWriteDeadline(time.Time) error { return nil }
 
-// exportConn exposes a Go net.Conn to JS as a sock object.
+// exportConn exposes a Go net.Conn to JS as a sock object. JS must call close
+// exactly once, and nothing after it: Go keeps each function, and the
+// connection and buffer it uses, until close releases them.
 func exportConn(c net.Conn) js.Value {
 	o := js.Global().Get("Object").New()
+	var funcs []js.Func
+	method := func(name string, f func(args []js.Value) any) {
+		fn := js.FuncOf(func(_ js.Value, args []js.Value) any { return f(args) })
+		funcs = append(funcs, fn)
+		o.Set(name, fn)
+	}
 	buf := make([]byte, 32<<10)
 	var rmu sync.Mutex
-	o.Set("read", js.FuncOf(func(js.Value, []js.Value) any {
+	method("read", func([]js.Value) any {
 		return promise(func() (any, error) {
 			rmu.Lock()
 			defer rmu.Unlock()
@@ -216,24 +240,27 @@ func exportConn(c net.Conn) js.Value {
 			}
 			return toJSBytes(nil), nil
 		})
-	}))
-	o.Set("write", js.FuncOf(func(_ js.Value, a []js.Value) any {
+	})
+	method("write", func(a []js.Value) any {
 		b := fromJSBytes(a[0])
 		return promise(func() (any, error) {
 			_, err := c.Write(b)
 			return js.Undefined(), err
 		})
-	}))
-	o.Set("closeWrite", js.FuncOf(func(js.Value, []js.Value) any {
+	})
+	method("closeWrite", func([]js.Value) any {
 		if cw, ok := c.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
+			go cw.CloseWrite()
 		}
 		return nil
-	}))
-	o.Set("close", js.FuncOf(func(js.Value, []js.Value) any {
-		c.Close()
+	})
+	method("close", func([]js.Value) any {
+		go c.Close()
+		for _, fn := range funcs {
+			fn.Release()
+		}
 		return nil
-	}))
+	})
 	o.Set("remoteAddress", c.RemoteAddr().String())
 	o.Set("localAddress", c.LocalAddr().String())
 	return o
@@ -242,7 +269,7 @@ func exportConn(c net.Conn) js.Value {
 func logf(format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
 	if host.Truthy() && host.Get("log").Type() == js.TypeFunction {
-		host.Call("log", line)
+		call(host.Get("log"), line)
 	} else {
 		fmt.Println(line)
 	}
@@ -313,13 +340,19 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // ---- nodes ---------------------------------------------------------------
 
+// listener handles the connections to one tailnet port.
+type listener struct {
+	handle func(net.Conn, netip.AddrPort)
+	close  func() // or nil
+}
+
 type node struct {
 	lb     *ipnlocal.LocalBackend
 	ns     *netstack.Impl
 	dialer *tsdial.Dialer
 
 	mu        sync.Mutex
-	listeners map[uint16]func(net.Conn, netip.AddrPort) // port -> handler
+	listeners map[uint16]listener // by port
 	httpc     *http.Client
 
 	// mintCtx is live until control accepts the node or it is logged out.
@@ -335,12 +368,12 @@ func newNode(cfg js.Value) js.Value {
 		}
 		return ""
 	}
-	n := &node{listeners: map[uint16]func(net.Conn, netip.AddrPort){}}
+	n := &node{listeners: map[uint16]listener{}}
 	n.mintCtx, n.stopMint = context.WithCancel(context.Background())
 	onStatus := cfg.Get("onStatus")
 	status := func(kv map[string]any) {
 		if onStatus.Type() == js.TypeFunction {
-			onStatus.Invoke(jsonValue(kv))
+			call(onStatus, jsonValue(kv))
 		}
 	}
 
@@ -367,9 +400,13 @@ func newNode(cfg js.Value) js.Value {
 	// listen(port, onConn): accept tailnet TCP connections to this node.
 	o.Set("listen", js.FuncOf(func(_ js.Value, a []js.Value) any {
 		cb := a[1]
-		n.setListener(uint16(a[0].Int()), func(c net.Conn, src netip.AddrPort) {
-			cb.Invoke(exportConn(c), n.whois(src))
-		})
+		n.setListener(uint16(a[0].Int()), listener{handle: func(c net.Conn, src netip.AddrPort) {
+			sock := exportConn(c)
+			if _, err := call(cb, sock, n.whois(src)); err != nil {
+				logf("listen handler: %v", err)
+				sock.Call("close")
+			}
+		}})
 		return nil
 	}))
 
@@ -381,7 +418,7 @@ func newNode(cfg js.Value) js.Value {
 		return nil
 	}))
 	o.Set("unlisten", js.FuncOf(func(_ js.Value, a []js.Value) any {
-		n.setListener(uint16(a[0].Int()), nil)
+		n.setListener(uint16(a[0].Int()), listener{})
 		return nil
 	}))
 
@@ -394,7 +431,7 @@ func newNode(cfg js.Value) js.Value {
 		return n.whois(ap)
 	}))
 
-	// fetch({method,url,headers,body}) -> Promise<{status,headers,body}>
+	// fetch({method,url,headers,body,redirect}) -> Promise<{status,headers,body}>
 	// HTTP over the tailnet. Bodies are buffered.
 	o.Set("fetch", js.FuncOf(func(_ js.Value, a []js.Value) any {
 		req := a[0]
@@ -409,7 +446,8 @@ func newNode(cfg js.Value) js.Value {
 				hdrs = append(hdrs, [2]string{h.Index(i).Index(0).String(), h.Index(i).Index(1).String()})
 			}
 		}
-		return promise(func() (any, error) { return n.fetch(method, url, hdrs, body) })
+		redirect := req.Get("redirect").String()
+		return promise(func() (any, error) { return n.fetch(method, url, hdrs, body, redirect) })
 	}))
 
 	o.Set("status", js.FuncOf(func(js.Value, []js.Value) any { return n.status() }))
@@ -511,7 +549,7 @@ func (n *node) start(cfg js.Value, str func(string) string, status func(map[stri
 		return fmt.Errorf("netstack start: %w", err)
 	}
 	n.lb, n.ns, n.dialer = lb, ns, dialer
-	n.httpc = &http.Client{Transport: &http.Transport{DialContext: dialer.UserDial}}
+	n.httpc = &http.Client{Transport: &http.Transport{DialContext: dialer.UserDial, IdleConnTimeout: 90 * time.Second}}
 
 	// getAuthKey() -> Promise<string> mints an auth key. It is called when the
 	// node turns out to need a login, not on every start, so a node that is
@@ -609,21 +647,29 @@ func (n *node) tcpHandlerForFlow(src, dst netip.AddrPort) (func(net.Conn), bool)
 		return nil, false
 	}
 	n.mu.Lock()
-	h, ok := n.listeners[dst.Port()]
+	l, ok := n.listeners[dst.Port()]
 	n.mu.Unlock()
 	if !ok {
-		return nil, false
+		// Refuse it. Otherwise netstack connects to this port on 127.0.0.1,
+		// which under wrangler dev is the developer's own machine.
+		return nil, true
 	}
-	return func(c net.Conn) { h(c, src) }, true
+	return func(c net.Conn) { l.handle(c, src) }, true
 }
 
-func (n *node) setListener(port uint16, h func(net.Conn, netip.AddrPort)) {
+// setListener replaces the listener on a port. A listener without a handler
+// removes it.
+func (n *node) setListener(port uint16, l listener) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	if h == nil {
+	old := n.listeners[port]
+	if l.handle == nil {
 		delete(n.listeners, port)
 	} else {
-		n.listeners[port] = h
+		n.listeners[port] = l
+	}
+	n.mu.Unlock()
+	if old.close != nil {
+		old.close()
 	}
 }
 
@@ -649,15 +695,13 @@ type whoisKey struct{}
 
 func (n *node) serveHTTP(port uint16, handler js.Value) {
 	ln := &chanListener{ch: make(chan net.Conn), closed: make(chan struct{})}
-	n.setListener(port, func(c net.Conn, _ netip.AddrPort) {
-		select {
-		case ln.ch <- c:
-		case <-ln.closed:
-			c.Close()
-		}
-	})
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			// The client hung up halfway. Don't pass on part of a body.
+			http.Error(w, "reading the request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		req := js.Global().Get("Object").New()
 		req.Set("method", r.Method)
 		scheme := "http"
@@ -676,7 +720,11 @@ func (n *node) serveHTTP(port uint16, handler js.Value) {
 		if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 			who = n.whois(ap)
 		}
-		res, err := await(handler.Invoke(req, who))
+		var res js.Value
+		p, err := call(handler, req, who)
+		if err == nil {
+			res, err = await(p)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -691,6 +739,17 @@ func (n *node) serveHTTP(port uint16, handler js.Value) {
 			w.Write(fromJSBytes(b))
 		}
 	})}
+	n.setListener(port, listener{
+		handle: func(c net.Conn, _ netip.AddrPort) {
+			select {
+			case ln.ch <- c:
+			case <-ln.closed:
+				c.Close()
+			}
+		},
+		// Lets the requests that are being served finish.
+		close: func() { go srv.Shutdown(context.Background()) },
+	})
 	go srv.Serve(ln)
 }
 
@@ -715,7 +774,7 @@ func (n *node) whois(ap netip.AddrPort) js.Value {
 	})
 }
 
-func (n *node) fetch(method, url string, hdrs [][2]string, body []byte) (any, error) {
+func (n *node) fetch(method, url string, hdrs [][2]string, body []byte, redirect string) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
@@ -725,7 +784,14 @@ func (n *node) fetch(method, url string, hdrs [][2]string, body []byte) (any, er
 	for _, h := range hdrs {
 		req.Header.Add(h[0], h[1])
 	}
-	resp, err := n.httpc.Do(req)
+	client := *n.httpc
+	switch redirect {
+	case "manual":
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	case "error":
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("unexpected redirect") }
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -767,7 +833,10 @@ func (n *node) status() js.Value {
 type jsStateStore struct{ get, set js.Value }
 
 func (s *jsStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
-	v := s.get.Invoke(string(id))
+	v, err := call(s.get, string(id))
+	if err != nil {
+		return nil, err
+	}
 	if v.IsNull() || v.IsUndefined() {
 		return nil, ipn.ErrStateNotExist
 	}
@@ -775,8 +844,8 @@ func (s *jsStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
 }
 
 func (s *jsStateStore) WriteState(id ipn.StateKey, bs []byte) error {
-	s.set.Invoke(string(id), hex.EncodeToString(bs))
-	return nil
+	_, err := call(s.set, string(id), hex.EncodeToString(bs))
+	return err
 }
 
 func (s *jsStateStore) All() func(yield func(ipn.StateKey, []byte) bool) {

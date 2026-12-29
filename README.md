@@ -78,10 +78,10 @@ An auth key wins if both are set. When you call `Tailnet.start` yourself, pass `
 
 Inside a Durable Object, `Tailnet.start(ctx, options)` returns a node. `TailnetObject` wraps it for you.
 
-- `connect("host:port")` opens TCP to a tailnet host. It returns a socket shaped like `cloudflare:sockets`, and MagicDNS names work.
+- `connect("host:port")` opens TCP to a tailnet host. It returns a socket shaped like `cloudflare:sockets`, and MagicDNS names work. The socket closes when the peer hangs up, unless you pass `{ allowHalfOpen: true }` as the second argument.
 - `fetch(url, init)` is HTTP over the tailnet.
 - `serve(port, (request, who) => Response)` is an HTTP server on the node's tailnet address.
-- `listen(port, (socket, who) => {})` accepts raw TCP.
+- `listen(port, (socket, who) => {})` accepts raw TCP. Close the socket when you are done with it. Ports without a listener refuse connections.
 - `whois("ip:port")`, `status()`, `ready()` and `logout()` do what their names say.
 
 Options: `authKey`, `clientID`, `idToken`, `preauthorized`, `hostname`, `controlURL`, `ephemeral`, `tags`, `exitNode`, `advertiseRoutes`, `dohURL`, `keepAlive`, `statePrefix`, `onLog`.
