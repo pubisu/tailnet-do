@@ -15,8 +15,12 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.js",
+    "test:e2e": "cd test/e2e/testnet && go build -o ../.testnet . && cd ../../.. && node --test test/e2e/*.test.js",
     "patch": "./scripts/apply-patches.sh",
     "build": "./scripts/apply-patches.sh && ./scripts/build-wasm.sh"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "miniflare": "^5.20261217.1"
+  }
 }

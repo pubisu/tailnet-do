@@ -20,12 +20,16 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          cache-dependency-path: |
+            go/go.sum
+            test/e2e/testnet/go.sum
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      - run: npm ci
       - run: npm test
       - run: npm run build
+      - run: npm run test:e2e
       - name: Vet the engine
         working-directory: go
         run: GOOS=js GOARCH=wasm go vet -tags "$(cat tags.txt)" .

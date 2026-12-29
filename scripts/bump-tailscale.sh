@@ -1,6 +1,7 @@
 #!/bin/sh
 # Move vendor/tailscale to a release and update what depends on it: the patches,
-# go/go.mod and go/tags.txt. Stages the new commit but commits nothing.
+# go/go.mod, go/tags.txt and the test tailnet's go.mod. Stages the new commit
+# but commits nothing.
 # Usage: scripts/bump-tailscale.sh [v1.2.3] (default: the latest stable release)
 set -eu
 cd "$(dirname "$0")/.."
@@ -43,6 +44,7 @@ go mod tidy
 go run tailscale.com/cmd/featuretags --min --add="$keep" >"$root/go/tags.txt.new"
 mv tags.txt.new tags.txt
 cd ..
+(cd test/e2e/testnet && go mod tidy)
 
 # go.mod replaces this library with our patched copy, so a new version that
 # Tailscale asks for has to be checked out here too.
@@ -51,4 +53,4 @@ if ! git -C vendor/websocket ls-remote origin "refs/tags/$want" "refs/tags/$want
   grep -q "^$(git rev-parse :vendor/websocket)"; then
   echo "Tailscale now uses coder/websocket $want. Move vendor/websocket to it as well."
 fi
-echo "Now on $version. Run npm run build, test, and commit."
+echo "Now on $version. Run npm run build and npm run test:e2e, and commit."

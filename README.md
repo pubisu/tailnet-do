@@ -100,6 +100,7 @@ Options: `authKey`, `clientID`, `idToken`, `preauthorized`, `hostname`, `control
 - `vendor/websocket` is the WebSocket library that Tailscale uses, pinned to the same version.
 - `patches/` holds our changes to both as `git format-patch` files.
 - `src/` is the JS library. `src/tailnet.wasm` is a build output.
+- `test/e2e/` runs the engine in `workerd` against a small tailnet of its own, `test/e2e/testnet/`.
 - `examples/exit-node/` is an exit node that also serves a page on the tailnet.
 - `examples/oidc/` serves a page on the tailnet and logs in without an auth key.
 
@@ -107,6 +108,14 @@ Options: `authKey`, `clientID`, `idToken`, `preauthorized`, `hostname`, `control
 git submodule update --init --depth 1
 npm run build                      # apply patches, then build src/tailnet.wasm
 cd examples/exit-node && npm install && npm run dev
+```
+
+To test, after a build:
+
+```sh
+npm ci
+npm test            # quick, needs no build
+npm run test:e2e    # about a minute and a half
 ```
 
 The examples use [`cf`](https://developers.cloudflare.com/cf/), the Cloudflare CLI, with Wrangler as its bundler. It needs Node.js 22.19 or later. The library itself works with `cf` and Wrangler projects alike.
@@ -120,4 +129,4 @@ git -C vendor/tailscale am "$PWD"/patches/tailscale/*.patch
 ./scripts/update-patches.sh
 ```
 
-To move to a newer Tailscale, run `./scripts/bump-tailscale.sh`. It takes a release tag, or picks the latest stable release, and updates the patches, `go/go.mod` and `go/tags.txt` to match.
+To move to a newer Tailscale, run `./scripts/bump-tailscale.sh`. It takes a release tag, or picks the latest stable release, and updates the patches and the Go files that depend on it.

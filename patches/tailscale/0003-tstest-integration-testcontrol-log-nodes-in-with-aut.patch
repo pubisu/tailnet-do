@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chipmunk <317311286+pubisu@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:57:13 +0000
+Subject: tstest/integration/testcontrol: log nodes in with auth keys
+
+For the tests in go/testnet. Not part of the engine.
+
+diff --git a/tstest/integration/testcontrol/testcontrol.go b/tstest/integration/testcontrol/testcontrol.go
+index c7b63e8d44285e7d2474ca4d1c7934722ccb0341..70f9656d7b1e236584b1a81a25dc7712bf0f80ea 100644
+--- a/tstest/integration/testcontrol/testcontrol.go
++++ b/tstest/integration/testcontrol/testcontrol.go
+@@ -59,11 +59,17 @@ type Server struct {
+ 	RequireAuth        bool
+ 	RequireAuthKey     string // required authkey for all nodes
+ 	RequireMachineAuth bool
+-	Verbose            bool
+-	DNSConfig          *tailcfg.DNSConfig // nil means no DNS config
+-	MagicDNSDomain     string
+-	C2NResponses       syncs.Map[string, func(*http.Response)] // token => onResponse func
+-	OnSetDNS           func(*tailcfg.SetDNSRequest) error
++
++	// AuthKeyOK, if non-nil, is called when a node that isn't logged in yet
++	// registers with an auth key. It reports whether the key logs the node in,
++	// or an error to send back. Use it with RequireAuth.
++	AuthKeyOK func(*tailcfg.RegisterRequest) error
++
++	Verbose        bool
++	DNSConfig      *tailcfg.DNSConfig // nil means no DNS config
++	MagicDNSDomain string
++	C2NResponses   syncs.Map[string, func(*http.Response)] // token => onResponse func
++	OnSetDNS       func(*tailcfg.SetDNSRequest) error
+ 
+ 	// StrictRegisterMachineKeySet, if true, makes the server panic if a
+ 	// machine sends a [tailcfg.RegisterRequest.MachineKeySet] that differs
+@@ -1022,6 +1028,23 @@ func (s *Server) addAuthPath(authPath string, nodeKey key.NodePublic) {
+ 	}
+ }
+ 
++// DeleteNodes removes the nodes with the given hostname, as an admin would, and
++// returns how many there were.
++func (s *Server) DeleteNodes(hostname string) (n int) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for k, node := range s.nodes {
++		if node.Hostinfo.Hostname() == hostname {
++			delete(s.nodes, k)
++			delete(s.users, k)
++			delete(s.logins, k)
++			delete(s.nodeKeyAuthed, k)
++			n++
++		}
++	}
++	return n
++}
++
+ // CompleteAuth marks the provided path or URL (containing
+ // "/auth/...")  as successfully authenticated, unblocking any
+ // requests blocked on that in serveRegister.
+@@ -1226,6 +1249,17 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
+ 			nodeKeyExpired = true
+ 		}
+ 	}
++	if s.AuthKeyOK != nil && req.Auth != nil && req.Auth.AuthKey != "" && !s.nodeKeyAuthed.Contains(nk) {
++		if err := s.AuthKeyOK(&req); err != nil {
++			delete(s.nodes, nk)
++			s.mu.Unlock()
++			w.WriteHeader(200)
++			w.Write(must.Get(s.encode(false, tailcfg.RegisterResponse{Error: err.Error()})))
++			return
++		}
++		s.nodeKeyAuthed.Make()
++		s.nodeKeyAuthed.Add(nk)
++	}
+ 	requireAuth := s.RequireAuth
+ 	if requireAuth && s.nodeKeyAuthed.Contains(nk) && !nodeKeyExpired {
+ 		requireAuth = false
+@@ -1559,7 +1593,7 @@ func (s *Server) serveMap(w http.ResponseWriter, r *http.Request, mkey key.Machi
+ 
+ 	node := s.Node(req.NodeKey)
+ 	if node == nil {
+-		http.Error(w, "node not found", 400)
++		http.Error(w, "node not found", http.StatusNotFound) // as in production
+ 		return
+ 	}
+ 	if node.Machine != mkey {

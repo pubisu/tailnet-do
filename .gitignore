@@ -4,3 +4,4 @@ src/tailnet.wasm
 .dev.vars
 .cloudflare/
 .DS_Store
+test/e2e/.testnet
